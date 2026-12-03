@@ -126,7 +126,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             stack
                 .lines()
                 .any(|frame| frame.split_once(": ").is_some_and(|(_, symbol)| {
-                    symbol.split("::").any(|part| part == "smoke_panic")
+                    let symbol = symbol.strip_suffix("()").unwrap_or(symbol);
+                    symbol.rsplit("::").next() == Some("smoke_panic")
                 })),
             "expected the installed smoke_panic symbol in this stack preview {:?}",
             stack.chars().take(STACK_PREVIEW_CHARS).collect::<String>()
