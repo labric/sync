@@ -23,8 +23,9 @@ fn main() -> Result<(), String> {
     let image =
         Screenshot(PathBuf::from(temp).join(format!("sync-pairing-{}.png", std::process::id())));
 
-    let (prompt, refresh) = image.read()?;
-    if prompt.is_some() || refresh {
+    let baseline = image.read()?;
+    fs::remove_file(&image.0).map_err(|error| format!("remove prelaunch screenshot: {error}"))?;
+    if baseline.prompt().is_some() || baseline.refresh {
         return Err(
             "pairing text was already visible before launch; use a clean CI desktop".into(),
         );
@@ -37,23 +38,34 @@ fn main() -> Result<(), String> {
         .spawn()
         .map_err(|error| format!("launch packaged app: {error}"))?);
     let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let mut last = None;
     while Instant::now() < deadline {
         app.check_running()?;
-        let (prompt, refresh) = image.read()?;
+        let labels = image.read()?;
         app.check_running()?;
-        if Instant::now() >= deadline {
-            break;
-        }
-        if let (Some(prompt), true) = (prompt, refresh) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let (Some(prompt), true, false) = (labels.prompt(), labels.refresh, remaining.is_zero())
+        {
             println!("Packaged app rendered pairing controls: '{prompt}' and 'Refresh pair code'");
             return Ok(());
         }
-        thread::sleep(CAPTURE_INTERVAL);
+        last = Some(labels);
+        thread::sleep(CAPTURE_INTERVAL.min(remaining));
     }
-    Err(
-        "timed out waiting for the pairing instructions and Refresh pair code in one screenshot"
-            .into(),
-    )
+    app.check_running()?;
+    let last = last.ok_or("timed out before capturing the packaged app desktop")?;
+    #[cfg(target_os = "linux")]
+    if env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true") {
+        // Linux CI uses an isolated display with real pairing disabled.
+        if let Err(error) = fs::rename(&image.0, image.0.with_file_name("sync-pairing-timeout.png"))
+        {
+            eprintln!("Could not preserve timeout screenshot ({error})");
+        }
+    }
+    Err(format!(
+        "timed out waiting for the pairing screen (last screenshot: 'Enter this code at'={}, 'labric.co/pair'={}, 'Refresh pair code'={})",
+        last.instructions, last.address, last.refresh
+    ))
 }
 
 struct App(Child);
@@ -79,8 +91,25 @@ impl Drop for App {
 
 struct Screenshot(PathBuf);
 
+struct Labels {
+    instructions: bool,
+    address: bool,
+    refresh: bool,
+}
+
+impl Labels {
+    fn prompt(&self) -> Option<&'static str> {
+        match (self.instructions, self.address) {
+            (true, true) => Some("Enter this code at labric.co/pair"),
+            (true, false) => Some("Enter this code at"),
+            (false, true) => Some("labric.co/pair"),
+            (false, false) => None,
+        }
+    }
+}
+
 impl Screenshot {
-    fn read(&self) -> Result<(Option<&'static str>, bool), String> {
+    fn read(&self) -> Result<Labels, String> {
         match fs::remove_file(&self.0) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -111,16 +140,11 @@ impl Screenshot {
             .filter(char::is_ascii_alphanumeric)
             .map(|character| character.to_ascii_lowercase())
             .collect();
-        let prompt = match (
-            text.contains("enterthiscodeat"),
-            text.contains("labriccopair"),
-        ) {
-            (true, true) => Some("Enter this code at labric.co/pair"),
-            (true, false) => Some("Enter this code at"),
-            (false, true) => Some("labric.co/pair"),
-            (false, false) => None,
-        };
-        Ok((prompt, text.contains("refreshpaircode")))
+        Ok(Labels {
+            instructions: text.contains("enterthiscodeat"),
+            address: text.contains("labriccopair"),
+            refresh: text.contains("refreshpaircode"),
+        })
     }
 }
 

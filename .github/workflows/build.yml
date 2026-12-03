@@ -269,7 +269,7 @@ jobs:
           bundle="$package_dir/Labric Sync.app"
           executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$bundle/Contents/Info.plist")
           app="$bundle/Contents/MacOS/$executable"
-          lipo -verify_arch "$PACKAGE_ARCH" "$app"
+          lipo "$app" -verify_arch "$PACKAGE_ARCH"
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             codesign --verify --deep --strict "$bundle"
           fi
@@ -291,18 +291,38 @@ jobs:
           rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$env:RUNNER_TEMP\pairing.exe"
           & "$env:RUNNER_TEMP\pairing.exe" "$env:ProgramFiles\Labric Sync\labric-sync.exe"
 
-      - name: Install the Debian package and check pairing
+      - name: Install the Debian package
         if: runner.os == 'Linux'
-        timeout-minutes: 3
         shell: bash
         run: |
           shopt -s nullglob
           packages=("$RUNNER_TEMP/pairing-package"/*.deb)
           [[ ${#packages[@]} == 1 ]]
           sudo apt-get install -y "${packages[0]}"
+
+      - name: Check pairing on the Linux desktop
+        id: linux-pairing
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        shell: bash
+        env:
+          # Xvfb has no hardware-backed desktop for WebKitGTK.
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
           rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$RUNNER_TEMP/pairing"
           no_proxy="$NO_PROXY" xvfb-run -a -s '-screen 0 1280x960x24' dbus-run-session -- bash -euc '
             openbox &
             trap "kill $!" EXIT
             "$RUNNER_TEMP/pairing" /usr/bin/labric-sync
           '
+
+      - name: Upload the Linux pairing timeout screenshot
+        if: failure() && steps.linux-pairing.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-pairing-timeout
+          path: ${{ runner.temp }}/sync-pairing-timeout.png
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
