@@ -54,9 +54,9 @@ fn main() -> Result<(), String> {
     }
     app.check_running()?;
     let last = last.ok_or("timed out before capturing the packaged app desktop")?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true") {
-        // Linux CI uses an isolated display with real pairing disabled.
+        // These CI jobs use fresh, unpaired desktops with real pairing disabled.
         if let Err(error) = fs::rename(&image.0, image.0.with_file_name("sync-pairing-timeout.png"))
         {
             eprintln!("Could not preserve timeout screenshot ({error})");
@@ -125,9 +125,40 @@ impl Screenshot {
         if !status.success() {
             return Err(format!("desktop capture failed with {tool} ({status})"));
         }
+        let labels = self.labels(&[])?;
+        #[cfg(target_os = "macos")]
+        if labels.prompt().is_none() || !labels.refresh {
+            return self.read_low_contrast(labels);
+        }
+        Ok(labels)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_low_contrast(&self, labels: Labels) -> Result<Labels, String> {
+        // Upscale small gray text before applying Tesseract's adaptive Otsu threshold.
+        let adjusted = Screenshot(self.0.with_extension("ocr.png"));
+        let conversion = Command::new("magick")
+            .arg(&self.0)
+            .args(["-colorspace", "gray", "-resize", "200%"])
+            .arg(&adjusted.0)
+            .output()
+            .map_err(|error| format!("start ImageMagick: {error}"))?;
+        if !conversion.status.success() {
+            return Err(format!("ImageMagick failed ({})", conversion.status));
+        }
+        let enhanced = adjusted.labels(&["-c", "thresholding_method=1"])?;
+        Ok(Labels {
+            instructions: labels.instructions || enhanced.instructions,
+            address: labels.address || enhanced.address,
+            refresh: labels.refresh || enhanced.refresh,
+        })
+    }
+
+    fn labels(&self, options: &[&str]) -> Result<Labels, String> {
         let ocr = Command::new("tesseract")
             .arg(&self.0)
             .args(["stdout", "-l", "eng", "--psm", "11"])
+            .args(options)
             .output()
             .map_err(|error| format!("start Tesseract OCR: {error}"))?;
         if !ocr.status.success() {

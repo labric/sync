@@ -238,7 +238,7 @@ jobs:
 
       - name: Install macOS desktop dependencies
         if: runner.os == 'macOS'
-        run: brew install tesseract
+        run: brew install imagemagick tesseract
 
       - name: Install Windows desktop dependencies
         if: runner.os == 'Windows'
@@ -255,6 +255,7 @@ jobs:
           sudo apt-get install -y dbus-x11 openbox scrot tesseract-ocr tesseract-ocr-eng xauth xvfb
 
       - name: Open the macOS package and check pairing
+        id: macos-pairing
         timeout-minutes: 3
         if: runner.os == 'macOS'
         shell: bash
@@ -309,19 +310,21 @@ jobs:
           # Xvfb has no hardware-backed desktop for WebKitGTK.
           WEBKIT_DISABLE_DMABUF_RENDERER: "1"
           LIBGL_ALWAYS_SOFTWARE: "1"
+          # Render pairing controls at 2× so OCR can read them.
+          GDK_SCALE: "2"
         run: |
           rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$RUNNER_TEMP/pairing"
-          no_proxy="$NO_PROXY" xvfb-run -a -s '-screen 0 1280x960x24' dbus-run-session -- bash -euc '
+          no_proxy="$NO_PROXY" xvfb-run -a -s '-screen 0 2048x1536x24' dbus-run-session -- bash -euc '
             openbox &
             trap "kill $!" EXIT
             "$RUNNER_TEMP/pairing" /usr/bin/labric-sync
           '
 
-      - name: Upload the Linux pairing timeout screenshot
-        if: failure() && steps.linux-pairing.outcome == 'failure'
+      - name: Upload the pairing timeout screenshot
+        if: failure() && (steps.linux-pairing.outcome == 'failure' || steps.macos-pairing.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
-          name: linux-pairing-timeout
+          name: pairing-timeout-${{ matrix.name }}
           path: ${{ runner.temp }}/sync-pairing-timeout.png
           if-no-files-found: ignore
           retention-days: 3
