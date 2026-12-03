@@ -128,6 +128,12 @@ New-Item -Force -ItemType File src-tauri/target/crash-symbols.txt | Out-Null
 pnpm tauri build --bundles msi --features crash-smoke-test --config .github/tauri.unsigned.conf.json --config .github/tauri.windows.crash.conf.json
 ```
 
+Run the panic probe against the installed smoke package with the version from `src-tauri/tauri.conf.json`.
+
+```text
+cargo run --locked --manifest-path src-tauri/tests/packaged/Cargo.toml --bin packaged_crash -- <absolute-installed-executable> <app-version>
+```
+
 ## Environment Variables
 
 | Variable | Description |

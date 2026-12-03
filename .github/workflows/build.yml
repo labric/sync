@@ -284,7 +284,7 @@ jobs:
             codesign --verify --deep --strict "$bundle"
           fi
           printf 'app=%s\n' "$app" >> "$GITHUB_OUTPUT"
-          rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$RUNNER_TEMP/pairing"
+          rustc --edition=2021 src-tauri/tests/packaged/packaged_pairing.rs -o "$RUNNER_TEMP/pairing"
           no_proxy="$NO_PROXY" "$RUNNER_TEMP/pairing" "$app"
 
       - name: Check crash reporting in the macOS package
@@ -295,7 +295,7 @@ jobs:
           SYNC_EXE: ${{ steps.macos-pairing.outputs.app }}
         run: |
           version=$(jq -er .version src-tauri/tauri.conf.json)
-          cargo run --locked --manifest-path .github/tests/Cargo.toml --bin packaged_crash -- "$SYNC_EXE" "$version"
+          cargo run --locked --manifest-path src-tauri/tests/packaged/Cargo.toml --bin packaged_crash -- "$SYNC_EXE" "$version"
 
       - name: Install the Windows package and check pairing
         if: runner.os == 'Windows'
@@ -309,7 +309,7 @@ jobs:
           $result = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$installer`" /quiet /norestart"
           if ($result.ExitCode -ne 0) { throw "Sync installation failed ($($result.ExitCode))" }
 
-          rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$env:RUNNER_TEMP\pairing.exe"
+          rustc --edition=2021 src-tauri/tests/packaged/packaged_pairing.rs -o "$env:RUNNER_TEMP\pairing.exe"
           & "$env:RUNNER_TEMP\pairing.exe" "$env:ProgramFiles\Labric Sync\labric-sync.exe"
 
       - name: Check crash reporting in the Windows package
@@ -318,7 +318,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
-          cargo run --locked --manifest-path .github/tests/Cargo.toml --bin packaged_crash -- "$env:ProgramFiles\Labric Sync\labric-sync.exe" "$version"
+          cargo run --locked --manifest-path src-tauri/tests/packaged/Cargo.toml --bin packaged_crash -- "$env:ProgramFiles\Labric Sync\labric-sync.exe" "$version"
 
       - name: Install the Debian package
         if: runner.os == 'Linux'
@@ -341,7 +341,7 @@ jobs:
           # Render pairing controls at 2× so OCR can read them.
           GDK_SCALE: "2"
         run: |
-          rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$RUNNER_TEMP/pairing"
+          rustc --edition=2021 src-tauri/tests/packaged/packaged_pairing.rs -o "$RUNNER_TEMP/pairing"
           no_proxy="$NO_PROXY" xvfb-run -a -s '-screen 0 2048x1536x24' dbus-run-session -- bash -euc '
             openbox &
             trap "kill $!" EXIT
@@ -354,7 +354,7 @@ jobs:
         shell: bash
         run: |
           version=$(jq -er .version src-tauri/tauri.conf.json)
-          cargo run --locked --manifest-path .github/tests/Cargo.toml --bin packaged_crash -- /usr/bin/labric-sync "$version"
+          cargo run --locked --manifest-path src-tauri/tests/packaged/Cargo.toml --bin packaged_crash -- /usr/bin/labric-sync "$version"
 
       - name: Upload the pairing timeout screenshot
         if: failure() && (steps.linux-pairing.outcome == 'failure' || steps.macos-pairing.outcome == 'failure')

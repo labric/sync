@@ -1,0 +1,11 @@
+[package]
+name = "windows-panic-symbols"
+version = "0.0.0"
+edition = "2021"
+publish = false
+workspace = "../../src-tauri"
+
+[dependencies]
+debugid = "0.8"
+object = { version = "0.40", default-features = false, features = ["pe", "read_core", "std"] }
+tempfile = "3"

@@ -6,7 +6,7 @@ use std::process::Command;
 
 use object::Object;
 
-#[path = "../../src-tauri/src/crash/symbol_name.rs"]
+#[path = "../../../src-tauri/src/crash/symbol_name.rs"]
 mod symbol_name;
 
 fn main() -> Result<(), Box<dyn Error>> {

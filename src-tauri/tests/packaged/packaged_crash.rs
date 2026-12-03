@@ -15,6 +15,8 @@ const PRIVATE_VALUE: &str = "labric-smoke-private";
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(25);
 // Give the final startup's asynchronous sender time to contact the mock.
 const NO_RESEND_TIMEOUT: Duration = Duration::from_secs(5);
+// Keep enough sanitized frames to diagnose missing symbols without flooding the CI log.
+const STACK_PREVIEW_CHARS: usize = 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut args = env::args_os().skip(1);
@@ -117,16 +119,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .split_once("\nstack backtrace:\n")
             .ok_or("crash report is missing its Rust stack")?;
         assert!(
+            !message.contains(PRIVATE_VALUE) && !stack.contains(['/', '\\']),
+            "report exposed private crash text or a local file path"
+        );
+        assert!(
             stack
                 .lines()
                 .any(|frame| frame.split_once(": ").is_some_and(|(_, symbol)| {
                     symbol.split("::").any(|part| part == "smoke_panic")
                 })),
-            "stack is missing the installed smoke_panic symbol"
-        );
-        assert!(
-            !message.contains(PRIVATE_VALUE) && !stack.contains(['/', '\\']),
-            "report exposed private crash text or a local file path"
+            "expected the installed smoke_panic symbol in this stack preview {:?}",
+            stack.chars().take(STACK_PREVIEW_CHARS).collect::<String>()
         );
 
         // Acknowledge each request individually so a duplicate remains observable.

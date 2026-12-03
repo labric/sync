@@ -6,7 +6,7 @@ authors = ["Labric"]
 edition = "2021"
 
 [workspace]
-members = ["../.github/tests"]
+members = ["tests/packaged", "../tools/windows-panic-symbols"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
