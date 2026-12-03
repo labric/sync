@@ -1,9 +1,12 @@
 [package]
 name = "labric-sync"
-version = "0.2.17"
+version = "0.2.18"
 description = "Labric Sync desktop app"
 authors = ["Labric"]
 edition = "2021"
+
+[workspace]
+members = ["../.github/tests"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -13,6 +16,14 @@ edition = "2021"
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "labric_sync_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# Enables crash injection in unsigned smoke-test packages.
+crash-smoke-test = []
+
+[profile.release]
+# Preserve function and line information for release crash symbolication.
+debug = 1
 
 [build-dependencies]
 dotenvy = "0.15.7"
@@ -32,7 +43,8 @@ sysinfo = "0.31"
 sha2 = "0.10"
 machine-uid = "0.5"
 tauri-plugin-process = "2"
-reqwest = { version = "0.11", features = ["json"] }
+reqwest = { version = "0.11", features = ["blocking", "json"] }
+dirs = "6"
 mime_guess = "2.0"
 glob = "0.3"
 log = "0.4"
@@ -45,6 +57,22 @@ chrono = "0.4"
 parking_lot = "0.12.5"
 bytes = "1.11.1"
 futures = "0.3"
+crash-handler = "0.8"
+minidumper = "0.11"
+minidump = "0.28"
+minidump-processor = { version = "0.28", default-features = false }
+minidump-unwind = { version = "0.28", features = ["debuginfo-unwind"] }
+breakpad-symbols = "0.28"
+tempfile = "3"
+backtrace = "0.3"
+object = { version = "0.40", default-features = false, features = ["read", "std"] }
+debugid = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"

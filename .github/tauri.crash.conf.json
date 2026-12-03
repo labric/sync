@@ -1,0 +1,8 @@
+{
+  "build": {
+    "beforeBundleCommand": "rustc --edition=2021 .github/crash-symbols.rs -o src-tauri/target/crash-symbols.exe && \"src-tauri/target/crash-symbols.exe\""
+  },
+  "bundle": {
+    "resources": { "target/crash-symbols.sym": "crash-symbols.sym" }
+  }
+}

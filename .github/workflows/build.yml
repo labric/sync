@@ -116,6 +116,9 @@ jobs:
         id: tauri
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_BUILD_TARGET: ${{ matrix.target }}
+          GOOGLE_ERROR_REPORTING_PROJECT: ${{ vars.GOOGLE_ERROR_REPORTING_PROJECT }}
+          GOOGLE_ERROR_REPORTING_API_KEY: ${{ secrets.GOOGLE_ERROR_REPORTING_API_KEY }}
 
           # macOS signing & notarization
           APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
@@ -133,7 +136,7 @@ jobs:
           # Publish this draft only after the packaged pairing checks pass.
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.release_args }}
+          args: ${{ matrix.release_args }} --config .github/tauri.crash.conf.json
 
       - name: Cleanup macOS keychain
         if: runner.os == 'macOS'
@@ -164,8 +167,10 @@ jobs:
       - name: Build unsigned packages
         uses: tauri-apps/tauri-action@v0
         id: tauri
+        env:
+          SYNC_BUILD_TARGET: ${{ matrix.target }}
         with:
-          args: ${{ matrix.pr_args }} --config .github/tauri.unsigned.conf.json
+          args: ${{ matrix.pr_args }} --features crash-smoke-test --config .github/tauri.unsigned.conf.json --config .github/tauri.crash.conf.json
 
       - uses: ./.github/actions/upload-pairing-package
         with:
@@ -274,8 +279,19 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             codesign --verify --deep --strict "$bundle"
           fi
+          printf 'app=%s\n' "$app" >> "$GITHUB_OUTPUT"
           rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$RUNNER_TEMP/pairing"
           no_proxy="$NO_PROXY" "$RUNNER_TEMP/pairing" "$app"
+
+      - name: Check crash reporting in the macOS package
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        timeout-minutes: 3
+        shell: bash
+        env:
+          SYNC_EXE: ${{ steps.macos-pairing.outputs.app }}
+        run: |
+          version=$(jq -er .version src-tauri/tauri.conf.json)
+          cargo run --locked --manifest-path .github/tests/Cargo.toml --bin packaged_crash -- "$SYNC_EXE" "$version"
 
       - name: Install the Windows package and check pairing
         if: runner.os == 'Windows'
@@ -291,6 +307,14 @@ jobs:
 
           rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$env:RUNNER_TEMP\pairing.exe"
           & "$env:RUNNER_TEMP\pairing.exe" "$env:ProgramFiles\Labric Sync\labric-sync.exe"
+
+      - name: Check crash reporting in the Windows package
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          cargo run --locked --manifest-path .github/tests/Cargo.toml --bin packaged_crash -- "$env:ProgramFiles\Labric Sync\labric-sync.exe" "$version"
 
       - name: Install the Debian package
         if: runner.os == 'Linux'
@@ -319,6 +343,14 @@ jobs:
             trap "kill $!" EXIT
             "$RUNNER_TEMP/pairing" /usr/bin/labric-sync
           '
+
+      - name: Check crash reporting in the Debian package
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          version=$(jq -er .version src-tauri/tauri.conf.json)
+          cargo run --locked --manifest-path .github/tests/Cargo.toml --bin packaged_crash -- /usr/bin/labric-sync "$version"
 
       - name: Upload the pairing timeout screenshot
         if: failure() && (steps.linux-pairing.outcome == 'failure' || steps.macos-pairing.outcome == 'failure')

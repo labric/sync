@@ -1,0 +1,15 @@
+[package]
+name = "packaged-smoke-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+workspace = "../../src-tauri"
+
+[[bin]]
+name = "packaged_crash"
+path = "packaged_crash.rs"
+
+[dependencies]
+serde_json = "1"
+tempfile = "3"
+tiny_http = "0.12"
