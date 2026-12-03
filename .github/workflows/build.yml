@@ -1,63 +1,51 @@
-name: publish
+name: Package Sync
 
 on:
+  pull_request:
   push:
     branches: [main]
 
 jobs:
   publish:
+    if: github.event_name == 'push'
     permissions:
       contents: write
-    strategy:
+    strategy: &build_matrix
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
-            args: "--target aarch64-apple-darwin --bundles app"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin --bundles app"
-          - platform: ubuntu-22.04
-            args: ""
-          - platform: windows-latest
-            args: ""
+          - name: macOS-arm64
+            platform: macos-latest
+            target: aarch64-apple-darwin
+            release_args: "--target aarch64-apple-darwin --bundles app"
+            pr_args: "--target aarch64-apple-darwin --bundles app"
+            extension: .app.tar.gz
+          - name: macOS-x64
+            platform: macos-latest
+            target: x86_64-apple-darwin
+            release_args: "--target x86_64-apple-darwin --bundles app"
+            pr_args: "--target x86_64-apple-darwin --bundles app"
+            extension: .app.tar.gz
+          - name: Linux-x64
+            platform: ubuntu-22.04
+            release_args: ""
+            pr_args: "--bundles deb"
+            extension: .deb
+          - name: Windows-x64
+            platform: windows-latest
+            release_args: ""
+            pr_args: "--bundles msi"
+            extension: .msi
     runs-on: ${{ matrix.platform }}
 
     steps:
       - uses: actions/checkout@v7
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
         with:
-          version: 10
-          run_install: false
+          persist-credentials: false
 
-      - name: Setup Node
-        uses: actions/setup-node@v7
+      - uses: ./.github/actions/setup-build
         with:
-          node-version: lts/*
-          cache: pnpm
-          cache-dependency-path: "**/pnpm-lock.yaml"
-
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
-      - name: Linux deps (ubuntu only)
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.0-dev libwebkit2gtk-4.1-dev \
-            libappindicator3-dev librsvg2-dev patchelf
-
-      - name: Install frontend deps
-        run: pnpm install --frozen-lockfile
+          target: ${{ matrix.target }}
 
       # ---------- macOS signing ----------
       - name: Import Apple Developer certificate
@@ -142,10 +130,202 @@ jobs:
           tagName: app-v__VERSION__
           releaseName: "Labric Sync v__VERSION__"
           releaseBody: "See the assets to download this version and install."
+          # Publish this draft only after the packaged pairing checks pass.
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }}
+          args: ${{ matrix.release_args }}
 
       - name: Cleanup macOS keychain
         if: runner.os == 'macOS'
         run: security delete-keychain build.keychain
+
+      - uses: ./.github/actions/upload-pairing-package
+        with:
+          name: pairing-${{ matrix.name }}
+          extension: ${{ matrix.extension }}
+          paths: ${{ steps.tauri.outputs.artifactPaths }}
+
+  package-pr:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    strategy: *build_matrix
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-build
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Build unsigned packages
+        uses: tauri-apps/tauri-action@v0
+        id: tauri
+        with:
+          args: ${{ matrix.pr_args }} --config .github/tauri.unsigned.conf.json
+
+      - uses: ./.github/actions/upload-pairing-package
+        with:
+          name: pairing-${{ matrix.name }}
+          extension: ${{ matrix.extension }}
+          paths: ${{ steps.tauri.outputs.artifactPaths }}
+
+  packaged-pairing:
+    name: Packaged pairing (${{ matrix.name }})
+    needs: [publish, package-pr]
+    # Check available packages even if another architecture failed to build.
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS-arm64
+            platform: macos-latest
+            arch: arm64
+          - name: macOS-x64
+            platform: macos-15-intel
+            arch: x86_64
+          - name: Linux-x64
+            platform: ubuntu-22.04
+          - name: Windows-x64
+            platform: windows-latest
+    runs-on: ${{ matrix.platform }}
+    env:
+      NO_PROXY: platform.labric.co
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pairing-${{ matrix.name }}
+          path: ${{ runner.temp }}/pairing-package
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Block the production pairing server on Linux and macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          printf '\n127.0.0.1 platform.labric.co\n::1 platform.labric.co\n' | sudo tee -a /etc/hosts > /dev/null
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sudo dscacheutil -flushcache
+            dscacheutil -q host -a name platform.labric.co \
+              | awk '/^(ip_address|ipv6_address):/ { if ($2 != "127.0.0.1" && $2 != "::1") invalid=1; found=1 } END { exit invalid || !found }'
+          else
+            getent ahosts platform.labric.co \
+              | awk '{ if ($1 != "127.0.0.1" && $1 != "::1") invalid=1 } END { exit invalid || !NR }'
+          fi
+
+      - name: Block the production pairing server on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Content -LiteralPath "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`r`n127.0.0.1 platform.labric.co`r`n::1 platform.labric.co" -Encoding ascii
+          Clear-DnsClientCache
+          $addresses = [System.Net.Dns]::GetHostAddresses('platform.labric.co')
+          if (!$addresses -or ($addresses | Where-Object { ![System.Net.IPAddress]::IsLoopback($_) })) {
+            throw 'Production hostname must resolve only to loopback'
+          }
+
+      - name: Install macOS desktop dependencies
+        if: runner.os == 'macOS'
+        run: brew install imagemagick tesseract
+
+      - name: Install Windows desktop dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install tesseract --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Tesseract installation failed ($LASTEXITCODE)" }
+          "$env:ProgramFiles\Tesseract-OCR" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus-x11 openbox scrot tesseract-ocr tesseract-ocr-eng xauth xvfb
+
+      - name: Open the macOS package and check pairing
+        id: macos-pairing
+        timeout-minutes: 3
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          package_dir="$RUNNER_TEMP/pairing-package"
+          shopt -s nullglob
+          packages=("$package_dir"/*.app.tar.gz)
+          [[ ${#packages[@]} == 1 ]]
+          tar -xzf "${packages[0]}" -C "$package_dir"
+          bundle="$package_dir/Labric Sync.app"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$bundle/Contents/Info.plist")
+          app="$bundle/Contents/MacOS/$executable"
+          lipo "$app" -verify_arch "$PACKAGE_ARCH"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            codesign --verify --deep --strict "$bundle"
+          fi
+          rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$RUNNER_TEMP/pairing"
+          no_proxy="$NO_PROXY" "$RUNNER_TEMP/pairing" "$app"
+
+      - name: Install the Windows package and check pairing
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $packageDir = Join-Path $env:RUNNER_TEMP 'pairing-package'
+          $packages = @(Get-ChildItem -LiteralPath $packageDir -Filter '*.msi' -File)
+          if ($packages.Count -ne 1) { throw 'Expected one Windows installer' }
+          $installer = $packages[0].FullName
+          $result = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$installer`" /quiet /norestart"
+          if ($result.ExitCode -ne 0) { throw "Sync installation failed ($($result.ExitCode))" }
+
+          rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$env:RUNNER_TEMP\pairing.exe"
+          & "$env:RUNNER_TEMP\pairing.exe" "$env:ProgramFiles\Labric Sync\labric-sync.exe"
+
+      - name: Install the Debian package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          packages=("$RUNNER_TEMP/pairing-package"/*.deb)
+          [[ ${#packages[@]} == 1 ]]
+          sudo apt-get install -y "${packages[0]}"
+
+      - name: Check pairing on the Linux desktop
+        id: linux-pairing
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        shell: bash
+        env:
+          # Xvfb has no hardware-backed desktop for WebKitGTK.
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          # Render pairing controls at 2× so OCR can read them.
+          GDK_SCALE: "2"
+        run: |
+          rustc --edition=2021 .github/tests/packaged_pairing.rs -o "$RUNNER_TEMP/pairing"
+          no_proxy="$NO_PROXY" xvfb-run -a -s '-screen 0 2048x1536x24' dbus-run-session -- bash -euc '
+            openbox &
+            trap "kill $!" EXIT
+            "$RUNNER_TEMP/pairing" /usr/bin/labric-sync
+          '
+
+      - name: Upload the pairing timeout screenshot
+        if: failure() && (steps.linux-pairing.outcome == 'failure' || steps.macos-pairing.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: pairing-timeout-${{ matrix.name }}
+          path: ${{ runner.temp }}/sync-pairing-timeout.png
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true

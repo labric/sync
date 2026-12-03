@@ -1,0 +1,44 @@
+name: Upload package for the pairing test
+description: Transfer one Tauri package from the build job to a clean desktop
+inputs:
+  name:
+    description: Artifact name that identifies the platform and architecture
+    required: true
+  extension:
+    description: File extension for the package to test
+    required: true
+  paths:
+    description: Tauri action artifactPaths output
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Find the package produced by Tauri
+      id: package
+      shell: bash
+      env:
+        ARTIFACT_PATHS: ${{ inputs.paths }}
+        PACKAGE_EXTENSION: ${{ inputs.extension }}
+      run: |
+        node <<'JS' >> "$GITHUB_OUTPUT"
+        const paths = JSON.parse(process.env.ARTIFACT_PATHS);
+        const extension = process.env.PACKAGE_EXTENSION;
+        let packages = paths.filter(path => path.endsWith(extension));
+        if (packages.length === 0 && extension === '.app.tar.gz' && process.env.GITHUB_EVENT_NAME === 'pull_request') {
+          // Without updater signing, tauri-action archives the .app after setting artifactPaths.
+          packages = paths.filter(path => path.endsWith('.app')).map(path => path + '.tar.gz');
+        }
+        if (packages.length !== 1) {
+          throw new Error(`Expected one ${extension} package, found ${packages.length}`);
+        }
+        console.log(`path=${packages[0]}`);
+        JS
+
+    - name: Upload the package
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ steps.package.outputs.path }}
+        if-no-files-found: error
+        compression-level: 0
+        overwrite: true

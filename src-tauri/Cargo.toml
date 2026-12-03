@@ -1,6 +1,6 @@
 [package]
 name = "labric-sync"
-version = "0.2.16"
+version = "0.2.17"
 description = "Labric Sync desktop app"
 authors = ["Labric"]
 edition = "2021"
