@@ -107,6 +107,9 @@ const WATCHED_FOLDER_CHANGED_EVENT: &str = "watched_folder_changed";
 // instead of undoing a newer stop or folder change
 #[doc(hidden)]
 pub type WatchGeneration = Arc<AtomicU64>;
+
+struct WatchGenerationState(WatchGeneration);
+
 // Recent file-change events, oldest first, one entry per path. Tauri drops
 // events emitted before the webview has registered listeners (e.g. the whole
 // initial scan of a watch resumed at startup), so the frontend replays this
@@ -151,8 +154,9 @@ async fn start_watching(
     upload_queue: tauri::State<'_, UploadQueue>,
     upload_config: tauri::State<'_, UploadConfigState>,
     watched_folder: tauri::State<'_, WatchedFolderState>,
-    generation: tauri::State<'_, WatchGeneration>,
+    generation: tauri::State<'_, WatchGenerationState>,
 ) -> Result<String, String> {
+    let generation = &generation.inner().0;
     let expected_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
     match start_watching_impl(
         folder_path.clone(),
@@ -161,7 +165,7 @@ async fn start_watching(
         upload_queue.inner(),
         upload_config.inner(),
         watched_folder.inner(),
-        generation.inner(),
+        generation,
         expected_generation,
     )? {
         WatchStartOutcome::Started => Ok(format!("Started watching: {folder_path}")),
@@ -402,12 +406,12 @@ pub fn enqueue_scanned_files<R: tauri::Runtime>(
 async fn stop_watching(
     watcher_state: tauri::State<'_, WatcherState>,
     watched_folder: tauri::State<'_, WatchedFolderState>,
-    generation: tauri::State<'_, WatchGeneration>,
+    generation: tauri::State<'_, WatchGenerationState>,
     app_handle: AppHandle,
 ) -> Result<String, String> {
     // Invalidate any in-flight start before clearing, so a start that is still
     // scanning cannot re-install itself after this stop completes
-    generation.fetch_add(1, Ordering::SeqCst);
+    generation.inner().0.fetch_add(1, Ordering::SeqCst);
     {
         let mut watcher = watcher_state.lock();
         *watcher = None;
@@ -626,8 +630,8 @@ async fn update_heartbeat_token(
 
 struct QuitFlag(AtomicBool);
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
+#[doc(hidden)]
+pub fn app_builder() -> tauri::Builder<tauri::Wry> {
     let watcher_state: WatcherState = Arc::new(Mutex::new(None));
     let watched_folder_state: WatchedFolderState = Arc::new(Mutex::new(None));
     let watch_generation: WatchGeneration = Arc::new(AtomicU64::new(0));
@@ -667,7 +671,7 @@ pub fn run() {
         }
     }));
 
-    let app = builder
+    builder
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -683,7 +687,7 @@ pub fn run() {
         .manage(QuitFlag(AtomicBool::new(false)))
         .manage(watcher_state.clone())
         .manage(watched_folder_state.clone())
-        .manage(watch_generation.clone())
+        .manage(WatchGenerationState(watch_generation.clone()))
         .manage(file_change_log.clone())
         .manage(upload_status_log.clone())
         .manage(http_client.clone())
@@ -863,6 +867,11 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = app_builder()
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
