@@ -1,0 +1,8 @@
+{
+  "build": {
+    "beforeBundleCommand": "cargo run --locked --manifest-path .github/tests/Cargo.toml --bin crash_symbols"
+  },
+  "bundle": {
+    "resources": { "target/crash-symbols.txt": "crash-symbols.txt" }
+  }
+}

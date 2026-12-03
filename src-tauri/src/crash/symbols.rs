@@ -1,45 +1,48 @@
 use std::fs::File;
-use std::io::Read;
-use std::path::PathBuf;
-
-use breakpad_symbols::SymbolFile;
+use std::io::{BufRead, BufReader, Read};
+use std::sync::OnceLock;
 
 #[path = "symbol_name.rs"]
 mod symbol_name;
 
-const MAP_NAME: &str = "crash-symbols.sym";
-// Bound work even if a local map has been replaced or corrupted.
-const MAX_MAP_BYTES: u64 = 16 * 1024 * 1024;
+// Bound decoding even if the local resource was replaced.
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-pub(super) fn resolve(build_id: &str, frames: &[u64]) -> Vec<Option<String>> {
-    let map = load(build_id);
-    frames
-        .iter()
-        .map(|address| {
-            let function = map.as_ref()?.functions.get(*address)?;
-            symbol_name::allowed(&function.name).then(|| function.name.clone())
-        })
-        .collect()
+struct Function {
+    address: u64,
+    size: u64,
+    name: String,
 }
 
-fn load(build_id: &str) -> Option<SymbolFile> {
-    let id = build_id.parse::<debugid::DebugId>().ok()?;
+pub(super) fn resolve(address: u64) -> Option<String> {
+    static MAP: OnceLock<Option<Vec<Function>>> = OnceLock::new();
+    let functions = MAP.get_or_init(load).as_ref()?;
+    let index = functions.partition_point(|function| function.address <= address);
+    let function = functions.get(index.checked_sub(1)?)?;
+    (address - function.address < function.size).then(|| function.name.clone())
+}
+
+fn load() -> Option<Vec<Function>> {
     let exe = std::env::current_exe().ok()?;
-    let map = File::open(map_path(exe.parent()?)).ok()?;
-    let symbols = SymbolFile::parse(map.take(MAX_MAP_BYTES), |_| {}).ok()?;
-    symbols
-        .module_id
-        .eq_ignore_ascii_case(&id.breakpad().to_string())
-        .then_some(symbols)
+    let file = File::open(exe.with_file_name("crash-symbols.txt")).ok()?;
+    let mut lines = BufReader::new(file.take(MAX_BYTES)).lines();
+    let sha = option_env!("SYNC_BUILD_SHA").unwrap_or("local");
+    if lines.next()?.ok()? != sha {
+        return None;
+    }
+
+    // dump_syms emits functions ordered by address.
+    Some(lines.map_while(Result::ok).filter_map(parse).collect())
 }
 
-fn map_path(dir: &std::path::Path) -> PathBuf {
-    let resources = if cfg!(target_os = "macos") {
-        dir.join("../Resources")
-    } else if cfg!(target_os = "linux") {
-        dir.join("../lib/Labric Sync")
-    } else {
-        dir.to_path_buf()
-    };
-    resources.join(MAP_NAME)
+fn parse(line: String) -> Option<Function> {
+    let mut fields = line.splitn(3, '\t');
+    let address = u64::from_str_radix(fields.next()?, 16).ok()?;
+    let size = u64::from_str_radix(fields.next()?, 16).ok()?;
+    let name = fields.next()?;
+    symbol_name::allowed(name).then(|| Function {
+        address,
+        size,
+        name: name.to_owned(),
+    })
 }

@@ -30,47 +30,20 @@ runs:
       with:
         workspaces: src-tauri
 
-    - name: Install the symbol extractor
+    - name: Install the Windows symbol extractor
+      if: runner.os == 'Windows'
       shell: bash
       run: |
-        case "$RUNNER_OS/$RUNNER_ARCH" in
-          macOS/ARM64)
-            archive=dump_syms-aarch64-apple-darwin.tar.xz
-            sha256=4945b7e5de0d7ad403822635f0fb912b69990fc412741ff2b7b512e168c40a32
-            ;;
-          macOS/X64)
-            archive=dump_syms-x86_64-apple-darwin.tar.xz
-            sha256=e255caf99e403b31613c756babcead8463f6e600c1a9e1e5531fbe27a7e29cf2
-            ;;
-          Linux/X64)
-            archive=dump_syms-x86_64-unknown-linux-gnu.tar.xz
-            sha256=0fc852a86b00337407d9d423cc388a24c3b489ccaaedcf92623cad57af5ca8ad
-            ;;
-          Windows/X64)
-            archive=dump_syms-x86_64-pc-windows-msvc.zip
-            sha256=bdf48486220708808a3e00aec78856ee1cce096189d47a1e2cb1c635f93bacc7
-            ;;
-          *) echo "No symbol extractor for $RUNNER_OS/$RUNNER_ARCH"; exit 1 ;;
-        esac
+        archive=dump_syms-x86_64-pc-windows-msvc.zip
         mkdir -p src-tauri/target "$RUNNER_TEMP/sync-symbol-tools"
         # tauri-build validates the resource before the post-link hook generates it.
-        : > src-tauri/target/crash-symbols.sym
+        : > src-tauri/target/crash-symbols.txt
         cd "$RUNNER_TEMP/sync-symbol-tools"
         curl --fail --silent --show-error --location \
           "https://github.com/mozilla/dump_syms/releases/download/v2.3.9/$archive" -o "$archive"
-        if [[ "$RUNNER_OS" == macOS ]]; then
-          printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c
-        else
-          printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c
-        fi
-        if [[ "$RUNNER_OS" == Windows ]]; then
-          unzip -q "$archive"
-          tool_dir="$(cygpath -w "$PWD")"
-        else
-          tar -xf "$archive"
-          tool_dir="$PWD/${archive%.tar.xz}"
-        fi
-        printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
+        printf '%s  %s\n' bdf48486220708808a3e00aec78856ee1cce096189d47a1e2cb1c635f93bacc7 "$archive" | sha256sum -c
+        unzip -q "$archive"
+        cygpath -w "$PWD" >> "$GITHUB_PATH"
 
     - name: Linux dependencies
       if: runner.os == 'Linux'

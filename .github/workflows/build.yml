@@ -33,8 +33,8 @@ jobs:
             extension: .deb
           - name: Windows-x64
             platform: windows-latest
-            release_args: ""
-            pr_args: "--bundles msi"
+            release_args: "--config .github/tauri.windows.crash.conf.json"
+            pr_args: "--bundles msi --config .github/tauri.windows.crash.conf.json"
             extension: .msi
     runs-on: ${{ matrix.platform }}
 
@@ -116,7 +116,10 @@ jobs:
         id: tauri
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SYNC_BUILD_TARGET: ${{ matrix.target }}
+          SYNC_BUILD_SHA: ${{ github.sha }}
+          CARGO_PROFILE_RELEASE_DEBUG: ${{ runner.os == 'Windows' && '1' || '0' }}
+          # linuxdeploy otherwise removes the AppImage executable's function names.
+          NO_STRIP: "1"
           GOOGLE_ERROR_REPORTING_PROJECT: ${{ vars.GOOGLE_ERROR_REPORTING_PROJECT }}
           GOOGLE_ERROR_REPORTING_API_KEY: ${{ secrets.GOOGLE_ERROR_REPORTING_API_KEY }}
 
@@ -136,7 +139,7 @@ jobs:
           # Publish this draft only after the packaged pairing checks pass.
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.release_args }} --config .github/tauri.crash.conf.json
+          args: ${{ matrix.release_args }}
 
       - name: Cleanup macOS keychain
         if: runner.os == 'macOS'
@@ -168,9 +171,10 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         id: tauri
         env:
-          SYNC_BUILD_TARGET: ${{ matrix.target }}
+          SYNC_BUILD_SHA: ${{ github.sha }}
+          CARGO_PROFILE_RELEASE_DEBUG: ${{ runner.os == 'Windows' && '1' || '0' }}
         with:
-          args: ${{ matrix.pr_args }} --features crash-smoke-test --config .github/tauri.unsigned.conf.json --config .github/tauri.crash.conf.json
+          args: ${{ matrix.pr_args }} --features crash-smoke-test --config .github/tauri.unsigned.conf.json
 
       - uses: ./.github/actions/upload-pairing-package
         with:

@@ -105,20 +105,27 @@ src-tauri/                  # Rust backend
 
 Pushing to `main` triggers a GitHub Actions workflow that builds for macOS (x86_64 + aarch64), Linux, and Windows. Builds are code-signed and published as draft GitHub Releases with updater artifacts.
 
-### Startup crash reporting
+### Rust panic reporting
 
-Release builds report Rust panics and native crashes directly to Google Cloud Error Reporting, including before device pairing. The crash helper can send while online and retries queued reports on later launches. If Google receives an event but the client loses the acknowledgement, a retry can deliver a duplicate.
+Release builds report Rust panics directly to Google Cloud Error Reporting, including before device pairing. They queue reports when delivery fails and retry them on a later launch. If Google receives an event but the client loses the acknowledgement, a retry can deliver a duplicate. Reports include the release Git SHA and sanitized Rust function names.
 
-Configure the GitHub Actions variable `GOOGLE_ERROR_REPORTING_PROJECT` and secret `GOOGLE_ERROR_REPORTING_API_KEY` to enable delivery. Enable Cloud Error Reporting in a dedicated Google Cloud project and restrict the key to the API's `projects.events.report` method. Every event in that project comes from an unverified client, so exclude the project from on-call paging and customer attribution. The key is present in the distributed app and can be extracted. Releases built without either setting omit delivery.
+Configure the GitHub Actions variable `GOOGLE_ERROR_REPORTING_PROJECT` and secret `GOOGLE_ERROR_REPORTING_API_KEY` to enable delivery. Enable Cloud Error Reporting in a dedicated Google Cloud project and restrict the key to the API's `projects.events.report` method. Treat events in that project as unverified and exclude them from on-call paging and customer attribution. Anyone with the distributed app can extract the key. Releases built without either setting omit delivery.
 
-Each release package contains `crash-symbols.sym`, a Breakpad map keyed by the executable's debug ID. It carries function names and executable offsets for looking up reported addresses. Pull request packages use an isolated loopback receiver to exercise crash recovery and symbol lookup on the installed app.
+macOS and Linux use the packaged executable's function names. Windows packages include a function map derived from the matching PDB, containing function names and offsets. Pull request packages use a loopback receiver to check panic capture, retries, and symbol names on the installed app.
 
-To build the unsigned smoke package locally, install Mozilla's `dump_syms` 2.3.9 on your PATH and run from the repository root. The example uses the host's default Rust target.
+Build a local unsigned smoke package on macOS or Linux from the repository root.
 
 ```bash
-mkdir -p src-tauri/target
-touch src-tauri/target/crash-symbols.sym
-pnpm tauri build --features crash-smoke-test --config .github/tauri.unsigned.conf.json --config .github/tauri.crash.conf.json
+pnpm tauri build --features crash-smoke-test --config .github/tauri.unsigned.conf.json
+```
+
+On Windows, install Mozilla's `dump_syms` 2.3.9 on your PATH and use these commands from the repository root.
+
+```powershell
+$env:CARGO_PROFILE_RELEASE_DEBUG = '1'
+New-Item -Force -ItemType Directory src-tauri/target | Out-Null
+New-Item -Force -ItemType File src-tauri/target/crash-symbols.txt | Out-Null
+pnpm tauri build --bundles msi --features crash-smoke-test --config .github/tauri.unsigned.conf.json --config .github/tauri.windows.crash.conf.json
 ```
 
 ## Environment Variables

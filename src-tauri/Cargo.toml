@@ -21,10 +21,6 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # Enables crash injection in unsigned smoke-test packages.
 crash-smoke-test = []
 
-[profile.release]
-# Preserve function and line information for release crash symbolication.
-debug = 1
-
 [build-dependencies]
 dotenvy = "0.15.7"
 tauri-build = { version = "2", features = [] }
@@ -38,7 +34,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 notify = { version = "6.1.1", features = ["macos_kqueue"] }
 tokio = { version = "1.0", features = ["full"] }
-uuid = { version = "1.0", features = ["v4"] }
+uuid = { version = "1.0", features = ["v4", "v7"] }
 sysinfo = "0.31"
 sha2 = "0.10"
 machine-uid = "0.5"
@@ -57,19 +53,8 @@ chrono = "0.4"
 parking_lot = "0.12.5"
 bytes = "1.11.1"
 futures = "0.3"
-crash-handler = "0.8"
-minidumper = "0.11"
-minidump = "0.28"
-minidump-processor = { version = "0.28", default-features = false }
-minidump-unwind = { version = "0.28", features = ["debuginfo-unwind"] }
-breakpad-symbols = "0.28"
 tempfile = "3"
 backtrace = "0.3"
-object = { version = "0.40", default-features = false, features = ["read", "std"] }
-debugid = "0.8"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }
