@@ -122,24 +122,19 @@ fn backlog_keeps_one_entry_per_path_across_rescans() {
 fn backlog_is_capped_and_evicts_oldest() {
     let app = mock_app();
     let dir = TempDir::new();
-    // File names sort by creation order so the eviction order is predictable
-    for i in 0..MAX_FILE_CHANGE_LOG + 10 {
+    let overflow = 10;
+    for i in 0..MAX_FILE_CHANGE_LOG + overflow {
         fs::write(dir.path().join(format!("f{i:04}.txt")), "x").unwrap();
     }
 
-    scan_folder_contents(&dir.path_str(), app.handle(), &|| false)
+    let files = scan_folder_contents(&dir.path_str(), app.handle(), &|| false)
         .expect("scan failed")
         .expect("scan unexpectedly superseded");
 
     let log = app.state::<FileChangeLog>();
-    let log = log.lock();
-    assert_eq!(log.len(), MAX_FILE_CHANGE_LOG);
-    // The oldest entries were evicted from the front
-    assert!(!log.iter().any(|e| e.path.ends_with("f0000.txt")));
-    assert!(log.iter().any(|e| e.path.ends_with(&format!(
-        "f{:04}.txt",
-        MAX_FILE_CHANGE_LOG + 9
-    ))));
+    let retained_paths: Vec<_> = log.lock().iter().map(|event| event.path.clone()).collect();
+    assert_eq!(retained_paths.len(), MAX_FILE_CHANGE_LOG);
+    assert_eq!(retained_paths, files[overflow..]);
 }
 
 #[test]
