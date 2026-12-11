@@ -19,8 +19,9 @@ use tauri::Manager;
 use uuid::Uuid;
 
 use labric_sync_lib::{
-    change_type, start_watching_impl, under_chosen_folder, FileChangeLog, UploadConfig, UploadConfigState, UploadQueue,
-    UploadStatusLog, WatchGeneration, WatchStartOutcome, WatcherState,
+    change_type, is_create_or_rename, queue_files_in_new_folder, start_watching_impl, under_chosen_folder,
+    FileChangeLog, UploadConfig, UploadConfigState, UploadQueue, UploadStatusLog, WalkedFolders, WatchGeneration,
+    WatchStartOutcome, WatcherState,
 };
 
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -273,6 +274,201 @@ fn a_file_created_in_a_folder_moved_in_from_outside_is_queued() {
     fs::write(watched.path("moved/after.txt"), "x").unwrap();
 
     watched.wait_queued("moved/after.txt");
+}
+
+// The operating system reports a folder that is moved in as one change, to
+// the folder; nothing is reported for the files that came with it.
+#[test]
+fn the_files_in_a_folder_moved_in_from_outside_are_queued() {
+    let (_dir, watched) = watched_folder();
+    let outside = TempDir::new();
+    fs::create_dir_all(outside.path().join("moved/deeper")).unwrap();
+    fs::write(outside.path().join("moved/top.txt"), "x").unwrap();
+    fs::write(outside.path().join("moved/deeper/inner.txt"), "x").unwrap();
+
+    fs::rename(outside.path().join("moved"), watched.path("moved")).unwrap();
+
+    watched.wait_queued("moved/top.txt");
+    watched.wait_queued("moved/deeper/inner.txt");
+    assert_eq!(watched.change("moved/deeper/inner.txt").as_deref(), Some("created"));
+}
+
+#[test]
+fn the_files_in_a_renamed_folder_are_queued_under_its_new_name() {
+    let (_dir, watched) = watched_folder();
+
+    fs::rename(watched.path("sub"), watched.path("renamed")).unwrap();
+
+    watched.wait_queued("renamed/existing.txt");
+    assert!(!watched.is_queued("sub/existing.txt"));
+}
+
+// A change to the folder itself that leaves its contents where they were
+// (its permissions, its modified time) must not walk it again.
+#[test]
+fn only_a_create_or_a_rename_says_a_path_appeared() {
+    use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
+    use notify::EventKind::{Access, Any, Create, Modify, Other, Remove};
+
+    assert!(is_create_or_rename(&Create(CreateKind::Folder)));
+    assert!(is_create_or_rename(&Create(CreateKind::Any)));
+    for mode in [RenameMode::Any, RenameMode::To, RenameMode::Both] {
+        assert!(is_create_or_rename(&Modify(ModifyKind::Name(mode))));
+    }
+
+    for kind in [
+        Modify(ModifyKind::Metadata(MetadataKind::Permissions)),
+        Modify(ModifyKind::Metadata(MetadataKind::WriteTime)),
+        Modify(ModifyKind::Data(DataChange::Content)),
+        Modify(ModifyKind::Any),
+        Remove(RemoveKind::Folder),
+        Access(notify::event::AccessKind::Any),
+        Any,
+        Other,
+    ] {
+        assert!(!is_create_or_rename(&kind), "{kind:?}");
+    }
+}
+
+// macOS goes on calling a folder created for a few seconds after it was, so
+// a change to its details in that while looks like a second appearance.
+#[cfg(unix)]
+#[test]
+fn a_change_to_the_details_of_a_folder_that_just_appeared_does_not_queue_its_files_again() {
+    let (_dir, watched) = watched_folder();
+    let outside = TempDir::new();
+    fs::create_dir(outside.path().join("moved")).unwrap();
+    fs::write(outside.path().join("moved/inner.txt"), "x").unwrap();
+    fs::rename(outside.path().join("moved"), watched.path("moved")).unwrap();
+    watched.wait_queued("moved/inner.txt");
+    watched.forget();
+
+    let moved = fs::File::open(watched.path("moved")).unwrap();
+    moved.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+    // Something reported after it, to know the change above has been handled
+    fs::write(watched.path("marker.txt"), "x").unwrap();
+
+    watched.wait_queued("marker.txt");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!watched.is_queued("moved/inner.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_appeared_is_walked_once_until_it_goes_or_is_replaced() {
+    let dir = TempDir::new();
+    let folder = dir.path().join("new");
+    let path = folder.to_string_lossy().to_string();
+    fs::create_dir(&folder).unwrap();
+    let mut walked = WalkedFolders::default();
+
+    assert!(walked.should_walk(&path));
+    assert!(!walked.should_walk(&path));
+
+    // Reported gone, itself or a folder it is inside, and back
+    walked.forget(&path);
+    assert!(walked.should_walk(&path));
+    walked.forget(&dir.path().to_string_lossy());
+    assert!(walked.should_walk(&path));
+    // Something else going leaves it remembered
+    walked.forget(&dir.path().join("new-er").to_string_lossy());
+    assert!(!walked.should_walk(&path));
+
+    // Another folder under the same name
+    fs::create_dir(dir.path().join("other")).unwrap();
+    fs::rename(&folder, dir.path().join("aside")).unwrap();
+    fs::rename(dir.path().join("other"), &folder).unwrap();
+    assert!(walked.should_walk(&path));
+}
+
+fn new_folder_fixture() -> (TempDir, tauri::App<MockRuntime>, UploadQueue) {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.path().join("new/deeper")).unwrap();
+    fs::write(dir.path().join("new/top.txt"), "x").unwrap();
+    fs::write(dir.path().join("new/deeper/inner.txt"), "x").unwrap();
+    fs::write(dir.path().join("beside.txt"), "x").unwrap();
+    let app = mock_builder()
+        .manage(FileChangeLog::default())
+        .manage(UploadStatusLog::default())
+        .build(mock_context(noop_assets()))
+        .expect("failed to build mock app");
+    (dir, app, UploadQueue::default())
+}
+
+fn queue_new_folder(
+    dir: &TempDir,
+    relative: &str,
+    app: &tauri::App<MockRuntime>,
+    queue: &UploadQueue,
+    config: UploadConfig,
+    is_superseded: &impl Fn() -> bool,
+) -> Vec<String> {
+    queue_files_in_new_folder(
+        &dir.path().join(relative).to_string_lossy(),
+        &dir.path().to_string_lossy(),
+        queue,
+        &Arc::new(Mutex::new(config)),
+        app.handle(),
+        is_superseded,
+    );
+    let mut queued: Vec<String> = queue.lock().iter().map(|item| item.relative_path.clone()).collect();
+    queued.sort();
+    queued
+}
+
+#[test]
+fn a_new_folders_files_are_queued_by_their_path_in_the_watched_folder() {
+    let (dir, app, queue) = new_folder_fixture();
+
+    let queued = queue_new_folder(&dir, "new", &app, &queue, UploadConfig::default(), &|| false);
+
+    assert_eq!(queued, ["new/deeper/inner.txt", "new/top.txt"]);
+}
+
+// "Ignore existing files" is about what was in the watched folder when
+// watching began; a folder that arrives later brings new files.
+#[test]
+fn a_new_folders_files_are_queued_even_when_existing_files_are_ignored() {
+    let (dir, app, queue) = new_folder_fixture();
+    let config = UploadConfig {
+        ignore_existing_files: true,
+        ..UploadConfig::default()
+    };
+
+    let queued = queue_new_folder(&dir, "new", &app, &queue, config, &|| false);
+
+    assert_eq!(queued, ["new/deeper/inner.txt", "new/top.txt"]);
+}
+
+#[test]
+fn a_new_folder_queues_nothing_for_a_watch_that_was_stopped_or_replaced() {
+    let (dir, app, queue) = new_folder_fixture();
+
+    let queued = queue_new_folder(&dir, "new", &app, &queue, UploadConfig::default(), &|| true);
+
+    assert!(queued.is_empty(), "{queued:?}");
+}
+
+#[test]
+fn a_new_file_is_not_treated_as_a_folder() {
+    let (dir, app, queue) = new_folder_fixture();
+
+    let queued = queue_new_folder(&dir, "beside.txt", &app, &queue, UploadConfig::default(), &|| false);
+
+    assert!(queued.is_empty(), "{queued:?}");
+}
+
+// The initial scan does not follow a link back up the tree; followed here it
+// would list the whole watched folder a second time, under the link.
+#[cfg(unix)]
+#[test]
+fn a_new_link_to_a_folder_it_is_inside_is_not_followed() {
+    let (dir, app, queue) = new_folder_fixture();
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("new/back")).unwrap();
+
+    let queued = queue_new_folder(&dir, "new/back", &app, &queue, UploadConfig::default(), &|| false);
+
+    assert!(queued.is_empty(), "{queued:?}");
 }
 
 // With a descriptor per file, files written faster than they could be opened
