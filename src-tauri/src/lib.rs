@@ -2,7 +2,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use parking_lot::Mutex;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,9 +27,8 @@ const EVENT_TYPE_OTHER: &str = "other";
 const BYTES_TO_GB_DIVISOR: u64 = 1024 * 1024 * 1024;
 
 mod http_client;
-use http_client::{create_shared_client, SharedHttpClient};
 #[doc(hidden)]
-pub use http_client::check_sync_response;
+pub use http_client::{check_sync_response, create_shared_client, SharedHttpClient};
 
 fn show_main_window(window: &WebviewWindow) {
     let _ = window.unminimize();
@@ -42,16 +41,17 @@ use tauri_plugin_store::StoreExt;
 use upload::{
     add_to_upload_queue_sync, add_to_upload_queue_with_event_type, clear_session_context,
     clear_upload_queue, get_org_members, get_queue_size, get_session_context, get_upload_config,
-    get_upload_progress, get_upload_status_backlog, process_upload_queue, restore_session_context,
+    get_upload_progress, get_upload_status_backlog, restore_session_context,
     restore_upload_config, set_session_context, set_upload_config, trigger_manual_upload,
-    SessionContext, SessionContextState, UploadProgress, UploadProgressState, UploadQueueGeneration,
-    SETTINGS_STORE_FILENAME,
+    HASH_CACHE_FILENAME,
 };
 // Public so integration tests can drive the watch lifecycle; not a real API
 #[doc(hidden)]
 pub use upload::{
-    emit_file_upload_status, FileUploadStatus, UploadConfig, UploadConfigState, UploadQueue,
-    UploadStatusLog, MAX_UPLOAD_STATUS_LOG,
+    emit_file_upload_status, process_upload_queue, FileUploadStatus, SessionContext,
+    SessionContextState, UploadConfig, UploadConfigState, UploadOptions, UploadProgress,
+    UploadProgressState, UploadQueue, UploadQueueGeneration, UploadStatusLog,
+    MAX_UPLOAD_STATUS_LOG, SETTINGS_STORE_FILENAME,
 };
 
 mod heartbeat;
@@ -204,47 +204,12 @@ pub fn start_watching_impl<R: tauri::Runtime>(
         log.lock().clear();
     }
 
-    // Scan the folder without touching the upload queue. Enqueueing is
-    // deferred until after the commit point below, so a start that is
-    // superseded mid-scan (the user stopped or picked another folder) leaves
-    // no uploads behind.
-    let files = match scan_folder_contents(&folder_path, app_handle, &is_superseded)? {
-        Some(files) => files,
-        None => {
-            log::info!("Initial scan of {folder_path} superseded before it finished; discarding");
-            return Ok(WatchStartOutcome::Superseded);
-        }
-    };
-
     let app_handle_clone = app_handle.clone();
-    let upload_queue_clone = upload_queue.clone();
-    let upload_config_clone = upload_config.clone();
     let folder_path_clone = folder_path.clone();
 
     // Channel to move work off the watcher callback thread so it never blocks
     let (watcher_tx, mut watcher_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, String)>();
-
-    // Spawn a task that drains the channel and queues uploads without blocking the watcher
-    {
-        let queue = upload_queue_clone.clone();
-        let config = upload_config_clone.clone();
-        let app = app_handle.clone();
-        let generation = generation.clone();
-        tauri::async_runtime::spawn(async move {
-            while let Some((file_path, base_path)) = watcher_rx.recv().await {
-                // Watcher events can race in around a stop or a newer start
-                // (the watcher briefly runs before the commit check below, and
-                // channel events may still be in flight when it is dropped).
-                // Once this watch is no longer the newest request, drop them
-                // instead of queueing uploads for a folder the user left.
-                if generation.load(Ordering::SeqCst) != expected_generation {
-                    break;
-                }
-                add_to_upload_queue_sync(file_path, base_path, &queue, &config, &app);
-            }
-        });
-    }
 
     // Create file watcher — callback only emits the event and sends to the channel,
     // never blocks on queue/config locks
@@ -270,8 +235,7 @@ pub fn start_watching_impl<R: tauri::Runtime>(
                 event_type: event_type.to_string(),
                 timestamp: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
+                    .map_or(0, |elapsed| elapsed.as_secs()),
             };
 
             // Send to frontend immediately — never blocked by queue locks
@@ -286,10 +250,25 @@ pub fn start_watching_impl<R: tauri::Runtime>(
     })
     .map_err(|e| format!("Failed to create watcher: {e}"))?;
 
-    // Start watching the folder
+    // Start watching before the scan, not after it: a file created while a
+    // long scan is running, in a folder the scan has already passed, is seen
+    // by neither if the watcher starts later. Its events wait in the channel
+    // until the watch is committed below.
     watcher
         .watch(Path::new(&folder_path), RecursiveMode::Recursive)
         .map_err(|e| format!("Failed to watch folder: {e}"))?;
+
+    // Scan the folder without touching the upload queue. Enqueueing is
+    // deferred until after the commit point below, so a start that is
+    // superseded mid-scan (the user stopped or picked another folder) leaves
+    // no uploads behind.
+    let files = match scan_folder_contents(&folder_path, app_handle, &is_superseded)? {
+        Some(files) => files,
+        None => {
+            log::info!("Initial scan of {folder_path} superseded before it finished; discarding");
+            return Ok(WatchStartOutcome::Superseded);
+        }
+    };
 
     // Install the watcher, record the watched folder in memory, and persist it
     // so watching resumes automatically on the next launch (e.g. autostart
@@ -308,6 +287,28 @@ pub fn start_watching_impl<R: tauri::Runtime>(
         if let Ok(store) = app_handle.store(SETTINGS_STORE_FILENAME) {
             store.set(WATCHED_FOLDER_STORE_KEY, serde_json::json!(folder_path));
         }
+    }
+
+    // The watch is committed: start queueing what the watcher reports,
+    // including anything it saw during the scan. Until now those events only
+    // waited in the channel, so a superseded start queued none of them.
+    {
+        let queue = upload_queue.clone();
+        let config = upload_config.clone();
+        let app = app_handle.clone();
+        let generation = generation.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some((file_path, base_path)) = watcher_rx.recv().await {
+                // Channel events may still be in flight when a stop or a newer
+                // start drops this watcher. Once this watch is no longer the
+                // newest request, drop them instead of queueing uploads for a
+                // folder the user left.
+                if generation.load(Ordering::SeqCst) != expected_generation {
+                    break;
+                }
+                add_to_upload_queue_sync(file_path, base_path, &queue, &config, &app);
+            }
+        });
     }
 
     // The watch is committed; now queue the scanned files for upload. A stop
@@ -330,20 +331,44 @@ pub fn start_watching_impl<R: tauri::Runtime>(
 /// aborted start has no upload side effects. Returns `Ok(None)` if a newer
 /// start/stop request arrived mid-walk (checked per entry, so a stop during a
 /// large scan takes effect almost immediately).
+///
+/// Only a watched folder that cannot be read at all is an error. A subfolder
+/// that cannot be read is skipped, so one locked or protected folder does not
+/// stop everything beside it from syncing.
 #[doc(hidden)]
 pub fn scan_folder_contents<R: tauri::Runtime>(
     folder_path: &str,
     app_handle: &AppHandle<R>,
     is_superseded: &impl Fn() -> bool,
 ) -> Result<Option<Vec<String>>, String> {
+    let root = PathBuf::from(folder_path);
     let mut files = Vec::new();
-    let mut dirs_to_visit = vec![PathBuf::from(folder_path)];
+    let mut dirs_to_visit = vec![root.clone()];
+    // Folders already walked, by their real location, so a link that points
+    // back up the tree is not followed round and round.
+    let mut visited = HashSet::new();
+    if let Ok(real_root) = fs::canonicalize(&root) {
+        visited.insert(real_root);
+    }
 
     while let Some(dir) = dirs_to_visit.pop() {
-        let entries =
-            fs::read_dir(&dir).map_err(|e| format!("Failed to read directory {dir:?}: {e}"))?;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir == root => {
+                return Err(format!("Failed to read directory {dir:?}: {e}"));
+            }
+            Err(e) => {
+                log::warn!("Skipping folder that cannot be read {dir:?}: {e}");
+                continue;
+            }
+        };
 
-        for entry in entries.flatten() {
+        // The operating system lists a folder in no particular order; sorting
+        // makes the file list and the order of uploads the same on every run.
+        let mut entries: Vec<fs::DirEntry> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in entries {
             if is_superseded() {
                 return Ok(None);
             }
@@ -353,15 +378,26 @@ pub fn scan_folder_contents<R: tauri::Runtime>(
                 event_type: EVENT_TYPE_INITIAL.to_string(),
                 timestamp: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
+                    .map_or(0, |elapsed| elapsed.as_secs()),
             };
             record_and_emit_file_change(app_handle, &file_change);
 
             if path.is_dir() {
                 let relative_path = upload::get_relative_path(&path.to_string_lossy(), folder_path);
                 upload::emit_file_upload_status(&relative_path, upload::STATUS_DIRECTORY, None, app_handle);
-                dirs_to_visit.push(path);
+                let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+                let already_walked = is_link
+                    && fs::canonicalize(&path).is_ok_and(|real| !visited.insert(real));
+                if already_walked {
+                    log::warn!("Not following {path:?}: it links to a folder already scanned");
+                } else {
+                    if !is_link {
+                        if let Ok(real) = fs::canonicalize(&path) {
+                            visited.insert(real);
+                        }
+                    }
+                    dirs_to_visit.push(path);
+                }
             } else {
                 files.push(path.to_string_lossy().to_string());
             }
@@ -646,6 +682,7 @@ pub fn app_builder() -> tauri::Builder<tauri::Wry> {
         total_failed: 0,
         in_flight: 0,
         current_uploading: None,
+        last_error: None,
     }));
     let session_context: SessionContextState = Arc::new(Mutex::new(SessionContext::default()));
     let http_client = create_shared_client();
@@ -741,6 +778,14 @@ pub fn app_builder() -> tauri::Builder<tauri::Wry> {
             let session_context_clone = session_context.clone();
             let http_client_clone = http_client.clone();
             let app_handle = app.handle().clone();
+            let upload_options = UploadOptions {
+                hash_cache_path: app
+                    .path()
+                    .app_data_dir()
+                    .ok()
+                    .map(|dir| dir.join(HASH_CACHE_FILENAME)),
+                ..UploadOptions::default()
+            };
 
             tauri::async_runtime::spawn(async move {
                 process_upload_queue(
@@ -751,6 +796,7 @@ pub fn app_builder() -> tauri::Builder<tauri::Wry> {
                     session_context_clone,
                     http_client_clone,
                     app_handle,
+                    upload_options,
                 )
                 .await;
             });

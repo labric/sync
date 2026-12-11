@@ -13,6 +13,8 @@ export interface UploadProgress {
   total_failed: number;
   in_flight: number;
   current_uploading: string | null;
+  // Why uploads are not getting through, until the next one succeeds
+  last_error: string | null;
 }
 
 export interface UploadItem {
