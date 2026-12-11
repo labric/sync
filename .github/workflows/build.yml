@@ -5,9 +5,38 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: package-${{ github.ref }}
+  # A release build on main always runs to the end.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Packaging takes several minutes, so a pull request is packaged only when it
+  # changes something that shapes the package. Main is always packaged.
+  scope:
+    name: Decide whether to package
+    if: github.event_name == 'pull_request'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      package: ${{ steps.scope.outputs.package }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # The merge commit and its parents: the base branch and the pull request.
+          fetch-depth: 2
+
+      - name: Compare the pull request with its base
+        id: scope
+        run: .github/scripts/package-scope.sh HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
+
   publish:
     if: github.event_name == 'push'
+    timeout-minutes: 45
     permissions:
       contents: write
     strategy: &build_matrix
@@ -46,6 +75,7 @@ jobs:
       - uses: ./.github/actions/setup-build
         with:
           target: ${{ matrix.target }}
+          cache-key: ${{ matrix.name }}
 
       # ---------- macOS signing ----------
       - name: Import Apple Developer certificate
@@ -146,10 +176,13 @@ jobs:
           paths: ${{ steps.tauri.outputs.artifactPaths }}
 
   package-pr:
-    if: github.event_name == 'pull_request'
+    needs: scope
+    if: needs.scope.outputs.package == 'true'
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy: *build_matrix
+    # The release build's runners, so pull requests start from main's build cache.
     runs-on: ${{ matrix.platform }}
 
     steps:
@@ -160,6 +193,7 @@ jobs:
       - uses: ./.github/actions/setup-build
         with:
           target: ${{ matrix.target }}
+          cache-key: ${{ matrix.name }}
 
       - name: Build unsigned packages
         uses: tauri-apps/tauri-action@v0
@@ -175,9 +209,10 @@ jobs:
 
   packaged-pairing:
     name: Packaged pairing (${{ matrix.name }})
-    needs: [publish, package-pr]
+    needs: [scope, publish, package-pr]
     # Check available packages even if another architecture failed to build.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.scope.outputs.package == 'true') }}
+    timeout-minutes: 15
     permissions:
       contents: read
     strategy:
@@ -238,6 +273,11 @@ jobs:
 
       - name: Install macOS desktop dependencies
         if: runner.os == 'macOS'
+        timeout-minutes: 5
+        env:
+          # Updating Homebrew itself is slow and has hung this job before.
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install imagemagick tesseract
 
       - name: Install Windows desktop dependencies
