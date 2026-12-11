@@ -273,6 +273,13 @@ pub fn start_watching_impl<R: tauri::Runtime>(
             }
         };
 
+        // Linux also reports a file being opened, read and closed. None of
+        // those is a change, and the close that follows every write would
+        // otherwise be the last thing the window hears about the file.
+        if matches!(event.kind, notify::EventKind::Access(_)) {
+            return;
+        }
+
         for path in event.paths {
             let path = under_chosen_folder(path, &chosen_folder, real_folder.as_deref());
             let exists = !matches!(
