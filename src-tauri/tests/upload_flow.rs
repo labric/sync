@@ -359,10 +359,12 @@ impl Harness {
         self.progress.lock().clone()
     }
 
+    /// The status of the file with this `/`-separated name. Windows records
+    /// the path with its own separator.
     fn status(&self, name: &str) -> Option<FileUploadStatus> {
         let log = self.app.state::<UploadStatusLog>();
         let log = log.lock();
-        log.iter().find(|s| s.relative_path == name).cloned()
+        log.iter().find(|s| s.relative_path.replace('\\', "/") == name).cloned()
     }
 
     fn stored_token(&self) -> Option<Value> {
