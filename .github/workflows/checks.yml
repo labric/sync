@@ -86,6 +86,12 @@ jobs:
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             librsvg2-dev libssl-dev libxdo-dev pkg-config
 
+      # A desktop user has this key; the runner's user does not, and the
+      # autostart test adds its entry to it without creating it.
+      - name: Create the Windows startup apps registry key
+        if: runner.os == 'Windows'
+        run: reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /f
+
       - name: Run Rust tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
