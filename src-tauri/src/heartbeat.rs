@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
-use crate::http_client::{check_sync_response, SharedHttpClient};
+use crate::http_client::{check_sync_response, SharedHttpClient, API_TIMEOUT};
 use crate::sync_token::store_rotated_token;
 use crate::WatchedFolderState;
 
@@ -241,6 +241,7 @@ async fn make_heartbeat_request(
         .post(&config.url)
         .header("Authorization", format!("Bearer {}", config.token))
         .json(&request_body)
+        .timeout(API_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("Request failed: {e}"))?;

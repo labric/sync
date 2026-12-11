@@ -9,6 +9,8 @@ export const Route = createFileRoute("/_protected")({
   component: ProtectedLayout,
 });
 
+const TOKEN_CHECK_INTERVAL_MS = 60_000;
+
 function ProtectedLayout() {
   const router = useRouter();
   const [isLoading, setIsLoading] = useState(true);
@@ -30,11 +32,8 @@ function ProtectedLayout() {
 
   useEffect(() => {
     const checkAuth = async () => {
-      setIsLoading(true);
       try {
         const token = await getToken();
-        console.log("Token check:", token);
-        
         if (token && token.exp && token.exp > Date.now() / 1000) {
           // Token exists and is not expired
           setIsAuthenticated(true);
@@ -54,6 +53,10 @@ function ProtectedLayout() {
       setIsLoading(false);
     };
     checkAuth();
+    // The app stays open for weeks, so a token can expire while this screen
+    // is up; without a repeat check nothing would ask the user to pair again.
+    const interval = setInterval(checkAuth, TOKEN_CHECK_INTERVAL_MS);
+    return () => clearInterval(interval);
   }, [router]);
 
   if (isLoading)

@@ -1,6 +1,6 @@
 [package]
 name = "labric-sync"
-version = "0.2.18"
+version = "0.2.19"
 description = "Labric Sync desktop app"
 authors = ["Labric"]
 edition = "2021"
@@ -32,7 +32,7 @@ sysinfo = "0.31"
 sha2 = "0.10"
 machine-uid = "0.5"
 tauri-plugin-process = "2"
-reqwest = { version = "0.11", features = ["json"] }
+reqwest = { version = "0.11", features = ["json", "stream"] }
 mime_guess = "2.0"
 glob = "0.3"
 log = "0.4"
@@ -43,7 +43,6 @@ crc32c = "0.6"
 base64 = "0.21"
 chrono = "0.4"
 parking_lot = "0.12.5"
-bytes = "1.11.1"
 futures = "0.3"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]

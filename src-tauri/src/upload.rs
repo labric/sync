@@ -1,7 +1,5 @@
 use base64::{engine::general_purpose, Engine as _};
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use crc32c::crc32c;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use parking_lot::Mutex;
@@ -16,7 +14,11 @@ use tokio::time::sleep;
 
 use futures::stream::{self, StreamExt};
 
-use crate::http_client::{check_response, check_sync_response, SharedHttpClient};
+use crate::http_client::{
+    check_response, check_sync_failure, check_sync_response, HttpFailure, SharedHttpClient,
+    API_TIMEOUT,
+};
+use crate::sync_token::is_expired;
 use crate::{EVENT_TYPE_INITIAL, EVENT_TYPE_MODIFIED};
 
 // Upload processing constants
@@ -93,6 +95,10 @@ pub struct UploadProgress {
     pub total_failed: usize,
     pub in_flight: usize,
     pub current_uploading: Option<String>,
+    /// Why uploads are not getting through, while the server cannot be
+    /// reached or is turning requests away. Cleared by the next success.
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -154,7 +160,7 @@ pub struct OrgMember {
 
 // ── API request/response types ──────────────────────────────────────────
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct FileCheckItem {
     #[serde(rename = "fileName")]
     file_name: String,
@@ -182,8 +188,13 @@ struct FileCheckResult {
     file_name: String,
     crc32c: Option<String>,
     status: String,
+    /// Empty for a file the server rejected.
+    #[serde(default)]
     file_id: String,
     upload_url: Option<String>,
+    /// Why the server rejected the file.
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -193,11 +204,21 @@ struct GetPresignedBatchResponse {
     files: Vec<FileCheckResult>,
 }
 
-/// An upload item paired with its already-read file content, to avoid reading twice.
+/// A queued file along with what the server is told about it.
 struct PreparedUpload {
     item: UploadItem,
-    file_content: Bytes,
     content_type: String,
+    check: FileCheckItem,
+    /// What the file looked like when `check` was made from it
+    size: u64,
+    modified_ns: u64,
+}
+
+enum PutFailure {
+    /// The file is no longer the one that was hashed, so the upload URL made
+    /// for that hash must not be used for it.
+    FileChanged,
+    Failed(HttpFailure),
 }
 
 // ── Small helpers ───────────────────────────────────────────────────────
@@ -238,12 +259,20 @@ pub fn get_upload_status_backlog(
     Ok(log.lock().clone())
 }
 
-pub fn should_ignore_file(file_path: &str, ignored_patterns: &[String]) -> bool {
-    ignored_patterns.iter().any(|pattern| {
-        glob::Pattern::new(pattern)
-            .map(|p| p.matches(file_path))
-            .unwrap_or(false)
-    })
+/// Whether a path relative to the watched folder matches an ignore pattern.
+/// A pattern applies at any depth, so `.DS_Store` and `node_modules/**` also
+/// match inside subfolders, and Windows separators match a `/` in a pattern.
+pub fn should_ignore_file(relative_path: &str, ignored_patterns: &[String]) -> bool {
+    let path = relative_path.replace('\\', "/");
+    let patterns: Vec<glob::Pattern> = ignored_patterns
+        .iter()
+        .filter_map(|pattern| glob::Pattern::new(&pattern.replace('\\', "/")).ok())
+        .collect();
+    // The path itself, then the path below each of its folders
+    let below_each_folder = path.match_indices('/').map(|(index, _)| &path[index + 1..]);
+    std::iter::once(path.as_str())
+        .chain(below_each_folder)
+        .any(|candidate| patterns.iter().any(|pattern| pattern.matches(candidate)))
 }
 
 fn get_content_type(file_path: &str) -> String {
@@ -276,8 +305,7 @@ pub fn get_relative_path(absolute_path: &str, base_path: &str) -> String {
     absolute_path.to_string()
 }
 
-fn compute_crc32c_hash(data: &[u8]) -> String {
-    let hash = crc32c(data);
+fn encode_crc32c(hash: u32) -> String {
     general_purpose::STANDARD.encode(hash.to_be_bytes())
 }
 
@@ -295,7 +323,7 @@ fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
-fn get_auth_token(app_handle: &AppHandle) -> Result<Option<String>, String> {
+fn get_auth_token<R: Runtime>(app_handle: &AppHandle<R>) -> Result<Option<String>, String> {
     let store = app_handle
         .store(SETTINGS_STORE_FILENAME)
         .map_err(|e| format!("Failed to access store: {e}"))?;
@@ -397,116 +425,294 @@ pub fn add_to_upload_queue_with_event_type<R: Runtime>(
     }
 }
 
-// ── Batch presigned URL request ─────────────────────────────────────────
+// ── Hash cache ──────────────────────────────────────────────────────────
 
-const MAX_CONCURRENT_FILE_READS: usize = 64;
+pub const HASH_CACHE_FILENAME: &str = "hash_cache.json";
+const HASH_CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(10);
+/// The cache is emptied past this many files rather than grow without bound
+/// as watched folders come and go; the next pass over each file refills it.
+const MAX_HASH_CACHE_ENTRIES: usize = 500_000;
+const HASH_READ_BUFFER_BYTES: usize = 1024 * 1024;
 
-async fn prepare_batch_items(items: Vec<UploadItem>) -> Vec<(PreparedUpload, FileCheckItem)> {
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+struct CachedHash {
+    size: u64,
+    modified_ns: u64,
+    crc32c: String,
+}
+
+/// The CRC32C of each file as it was last read, keyed by absolute path. A file
+/// whose size and modified time are unchanged is not read again, so a restart
+/// does not re-read the whole watched folder. The server still decides whether
+/// each file needs uploading; the cache only spares the read.
+#[derive(Default)]
+struct HashCache {
+    entries: HashMap<String, CachedHash>,
+    path: Option<std::path::PathBuf>,
+    dirty: bool,
+    last_saved: Option<std::time::Instant>,
+}
+
+impl HashCache {
+    fn load(path: Option<std::path::PathBuf>) -> Self {
+        let entries = path
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            entries,
+            path,
+            dirty: false,
+            last_saved: None,
+        }
+    }
+
+    fn get(&self, path: &str, size: u64, modified_ns: u64) -> Option<String> {
+        self.entries
+            .get(path)
+            .filter(|cached| cached.size == size && cached.modified_ns == modified_ns)
+            .map(|cached| cached.crc32c.clone())
+    }
+
+    fn insert(&mut self, path: String, cached: CachedHash) {
+        if self.entries.len() >= MAX_HASH_CACHE_ENTRIES {
+            self.entries.clear();
+        }
+        self.entries.insert(path, cached);
+        self.dirty = true;
+    }
+
+    /// The serialized cache and where to write it, when there are unsaved
+    /// changes and the last save was not too recent.
+    fn take_due_save(&mut self) -> Option<(std::path::PathBuf, Vec<u8>)> {
+        let recently_saved = self
+            .last_saved
+            .is_some_and(|saved| saved.elapsed() < HASH_CACHE_SAVE_INTERVAL);
+        if !self.dirty || recently_saved {
+            return None;
+        }
+        let path = self.path.clone()?;
+        let bytes = serde_json::to_vec(&self.entries).ok()?;
+        self.dirty = false;
+        self.last_saved = Some(std::time::Instant::now());
+        Some((path, bytes))
+    }
+}
+
+type HashCacheState = Arc<Mutex<HashCache>>;
+
+async fn save_hash_cache_if_due(cache: &HashCacheState) {
+    let Some((path, bytes)) = cache.lock().take_due_save() else {
+        return;
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        // Written beside the cache and renamed over it, so a crash mid-write
+        // leaves the previous cache rather than a truncated one.
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, bytes)?;
+        std::fs::rename(&temporary, &path)
+    })
+    .await;
+    if let Ok(Err(e)) = result {
+        warn!("Failed to save the file hash cache: {e}");
+    }
+}
+
+fn hash_file(path: &str) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = vec![0u8; HASH_READ_BUFFER_BYTES];
+    let mut hash = 0u32;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash = crc32c::crc32c_append(hash, &buffer[..read]);
+    }
+    Ok(encode_crc32c(hash))
+}
+
+fn modified_ns(metadata: &std::fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64)
+}
+
+// ── Preparing a batch ───────────────────────────────────────────────────
+
+const MAX_CONCURRENT_HASHES: usize = 8;
+
+enum Prepared {
+    Ready(PreparedUpload),
+    /// The file was deleted or replaced by a folder before it could be read.
+    Gone,
+    /// The file is there but could not be read, for example while another
+    /// program still has it locked.
+    Unreadable(UploadItem, String),
+}
+
+/// Reads what the server needs to know about one queued file. The content is
+/// hashed in pieces and never held in memory whole.
+async fn prepare_item(item: UploadItem, cache: &HashCacheState) -> Prepared {
+    let metadata = match tokio::fs::metadata(&item.path).await {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Prepared::Gone,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Prepared::Gone,
+        Err(e) => return Prepared::Unreadable(item, format!("Could not read the file: {e}")),
+    };
+    let size = metadata.len();
+    let modified = modified_ns(&metadata);
+
+    let cached = cache.lock().get(&item.path, size, modified);
+    let crc32c = match cached {
+        Some(crc32c) => {
+            debug!(
+                "'{}' is unchanged since it was last read; not reading it again",
+                item.relative_path
+            );
+            crc32c
+        }
+        None => {
+            let path = item.path.clone();
+            let hashed = tokio::task::spawn_blocking(move || hash_file(&path)).await;
+            let crc32c = match hashed {
+                Ok(Ok(crc32c)) => crc32c,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Prepared::Gone,
+                Ok(Err(e)) => {
+                    return Prepared::Unreadable(item, format!("Could not read the file: {e}"))
+                }
+                Err(e) => {
+                    return Prepared::Unreadable(item, format!("Could not read the file: {e}"))
+                }
+            };
+            // A file written to while it was being read has a hash of neither
+            // its old nor its new content.
+            match tokio::fs::metadata(&item.path).await {
+                Ok(after) if after.len() == size && modified_ns(&after) == modified => {}
+                _ => {
+                    return Prepared::Unreadable(
+                        item,
+                        "The file changed while it was being read".to_string(),
+                    )
+                }
+            }
+            cache.lock().insert(
+                item.path.clone(),
+                CachedHash {
+                    size,
+                    modified_ns: modified,
+                    crc32c: crc32c.clone(),
+                },
+            );
+            crc32c
+        }
+    };
+
+    let content_type = get_content_type(&item.path);
+    let check = FileCheckItem {
+        file_name: item.relative_path.clone(),
+        content_type: content_type.clone(),
+        crc32c: Some(crc32c),
+        file_created_at: metadata.created().ok().and_then(system_time_to_iso8601),
+        file_modified_at: metadata.modified().ok().and_then(system_time_to_iso8601),
+    };
+    Prepared::Ready(PreparedUpload {
+        item,
+        content_type,
+        check,
+        size,
+        modified_ns: modified,
+    })
+}
+
+async fn prepare_batch_items(items: Vec<UploadItem>, cache: &HashCacheState) -> Vec<Prepared> {
     stream::iter(items)
-        .map(|item| async move {
-            let file_content: Bytes = match tokio::fs::read(&item.path).await {
-                Ok(content) => content.into(),
-                Err(e) => {
-                    warn!(
-                        "Failed to read file '{}' for batch request: {}",
-                        item.relative_path, e
-                    );
-                    return None;
-                }
-            };
-
-            let content_type = get_content_type(&item.path);
-            let crc32c_hash = compute_crc32c_hash(&file_content);
-
-            let (file_created_at, file_modified_at) = match tokio::fs::metadata(&item.path).await {
-                Ok(metadata) => (
-                    metadata.created().ok().and_then(system_time_to_iso8601),
-                    metadata.modified().ok().and_then(system_time_to_iso8601),
-                ),
-                Err(e) => {
-                    warn!("Failed to get file timestamps for '{}': {}", item.path, e);
-                    (None, None)
-                }
-            };
-
-            let check_item = FileCheckItem {
-                file_name: item.relative_path.clone(),
-                content_type: content_type.clone(),
-                crc32c: Some(crc32c_hash),
-                file_created_at,
-                file_modified_at,
-            };
-
-            let upload = PreparedUpload {
-                item,
-                file_content,
-                content_type,
-            };
-
-            Some((upload, check_item))
-        })
-        .buffer_unordered(MAX_CONCURRENT_FILE_READS)
-        .filter_map(|x| async { x })
+        .map(|item| prepare_item(item, cache))
+        .buffered(MAX_CONCURRENT_HASHES)
         .collect()
         .await
 }
 
-async fn get_presigned_urls_batch(
-    prepared: &[(PreparedUpload, FileCheckItem)],
+// ── Batch presigned URL request ─────────────────────────────────────────
+
+/// The delays and time limits of the upload loop, and where it keeps its hash
+/// cache. The app always runs with the defaults; tests shorten them.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct UploadOptions {
+    /// No cache is read or written without a path.
+    pub hash_cache_path: Option<std::path::PathBuf>,
+    /// Wait before a failed request for upload URLs is sent again, and the
+    /// unit a failed file's own wait grows from.
+    pub retry_delay: Duration,
+    /// The server signs one URL per file, so a full batch takes a while.
+    pub upload_urls_timeout: Duration,
+    /// Time allowed for an upload before the allowance for its size.
+    pub upload_base_timeout: Duration,
+    /// The server reads the stored object back before answering.
+    pub confirm_timeout: Duration,
+    pub confirm_retry_delay: Duration,
+    /// Upload URLs last 15 minutes on the server. A file still waiting for an
+    /// upload slot this long after its URL was issued asks for a fresh one.
+    pub upload_url_max_age: Duration,
+}
+
+impl Default for UploadOptions {
+    fn default() -> Self {
+        Self {
+            hash_cache_path: None,
+            retry_delay: RETRY_DELAY,
+            upload_urls_timeout: Duration::from_secs(120),
+            upload_base_timeout: Duration::from_secs(120),
+            confirm_timeout: Duration::from_secs(60),
+            confirm_retry_delay: Duration::from_secs(2),
+            upload_url_max_age: Duration::from_secs(10 * 60),
+        }
+    }
+}
+
+async fn get_presigned_urls_batch<R: Runtime>(
+    prepared: &[PreparedUpload],
     config: &UploadConfig,
     session_context: &SessionContext,
     token: &str,
     client: &SharedHttpClient,
-    app_handle: &AppHandle,
-) -> Result<Vec<FileCheckResult>, String> {
-    if prepared.is_empty() {
-        return Ok(vec![]);
-    }
-
+    app_handle: &AppHandle<R>,
+    timeout: Duration,
+) -> Result<Vec<FileCheckResult>, HttpFailure> {
     info!(
         "Requesting presigned URLs for {} files in batch",
         prepared.len()
     );
 
-    let file_check_items: Vec<FileCheckItem> = prepared
-        .iter()
-        .map(|(_, check)| FileCheckItem {
-            file_name: check.file_name.clone(),
-            content_type: check.content_type.clone(),
-            crc32c: check.crc32c.clone(),
-            file_created_at: check.file_created_at.clone(),
-            file_modified_at: check.file_modified_at.clone(),
-        })
-        .collect();
-
     let batch_url = format!("{}/api/sync/upload-urls", config.server_url);
-
-    debug!(
-        "Sending batch request to: {} with {} files",
-        batch_url,
-        file_check_items.len()
-    );
-
     let (active_user_id, active_metadata) = session_context.active_fields();
     let response = client
         .post(&batch_url)
         .header("Authorization", format!("Bearer {token}"))
         .json(&GetPresignedBatchBody {
-            files: file_check_items,
+            files: prepared.iter().map(|upload| upload.check.clone()).collect(),
             session_user_id: active_user_id.cloned(),
             session_metadata: active_metadata.cloned(),
         })
+        .timeout(timeout)
         .send()
         .await
-        .map_err(|e| format!("Failed to send batch presigned request: {e}"))?;
+        .map_err(|e| {
+            HttpFailure::transport(format!("Failed to send batch presigned request: {e}"))
+        })?;
 
     let response =
-        check_sync_response(response, "Batch presigned request", token, app_handle).await?;
+        check_sync_failure(response, "Batch presigned request", token, app_handle).await?;
 
-    let batch_response: GetPresignedBatchResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse batch presigned response: {e}"))?;
+    let batch_response: GetPresignedBatchResponse = response.json().await.map_err(|e| {
+        HttpFailure::transport(format!("Failed to parse batch presigned response: {e}"))
+    })?;
 
     info!(
         "Batch request successful: {} files processed",
@@ -518,105 +724,154 @@ async fn get_presigned_urls_batch(
 
 // ── Single file upload ──────────────────────────────────────────────────
 
-/// PUT the file content to the presigned URL. This is the only part that
-/// should be held under the concurrency semaphore.
+/// An upload slower than this on average is taken to have stalled.
+const MIN_UPLOAD_BYTES_PER_SEC: u64 = 25_000;
+
+fn upload_timeout(base: Duration, size: u64) -> Duration {
+    base + Duration::from_secs(size / MIN_UPLOAD_BYTES_PER_SEC)
+}
+
+/// PUT the file to the presigned URL, streamed from disk so a large file is
+/// never held in memory. This is the only part that should be held under the
+/// concurrency semaphore.
 async fn upload_file_put(
-    item: &UploadItem,
-    file_content: Bytes,
-    content_type: &str,
+    upload: &PreparedUpload,
     upload_url: &str,
     client: &SharedHttpClient,
-    app_handle: &AppHandle,
-) -> Result<(), String> {
+    base_timeout: Duration,
+) -> Result<(), PutFailure> {
+    let item = &upload.item;
     info!(
         "Starting upload for file: {} (attempt: {})",
         item.relative_path,
         item.retry_count + 1
     );
 
-    emit_file_upload_status(&item.relative_path, STATUS_UPLOADING, None, app_handle);
-
-    let file_size = file_content.len();
-    debug!(
-        "Uploading {} bytes for file: {}",
-        file_size, item.relative_path
-    );
+    let unreadable = |e: std::io::Error| {
+        PutFailure::Failed(HttpFailure::transport(format!(
+            "Could not read '{}' to upload it: {e}",
+            item.relative_path
+        )))
+    };
+    let file = tokio::fs::File::open(&item.path).await.map_err(unreadable)?;
+    // Checked on the open file, so what is streamed is what was checked
+    let metadata = file.metadata().await.map_err(unreadable)?;
+    let size = metadata.len();
+    if size != upload.size || modified_ns(&metadata) != upload.modified_ns {
+        return Err(PutFailure::FileChanged);
+    }
 
     let response = client
         .put(upload_url)
-        .header("Content-Type", content_type)
-        .body(file_content)
+        .header(reqwest::header::CONTENT_TYPE, &upload.content_type)
+        // A streamed body has no length of its own; without this header it
+        // would be sent chunked.
+        .header(reqwest::header::CONTENT_LENGTH, size)
+        .timeout(upload_timeout(base_timeout, size))
+        .body(reqwest::Body::from(file))
         .send()
         .await
         .map_err(|e| {
-            format!(
-                "Failed to upload file '{}' to presigned URL: {}",
-                item.relative_path, e
-            )
+            PutFailure::Failed(HttpFailure::transport(format!(
+                "Failed to upload file '{}' to presigned URL: {e}",
+                item.relative_path
+            )))
         })?;
 
-    check_response(response, &format!("Upload for '{}'", item.relative_path)).await?;
+    check_response(response, &format!("Upload for '{}'", item.relative_path))
+        .await
+        .map_err(PutFailure::Failed)?;
 
     info!(
-        "Successfully uploaded file: {} ({} bytes)",
-        item.relative_path, file_size
+        "Successfully uploaded file: {} ({size} bytes)",
+        item.relative_path
     );
 
     Ok(())
 }
 
-async fn update_file_metadata(
+const CONFIRM_ATTEMPTS: u32 = 3;
+
+/// Tells the server the object is stored. Until this succeeds the server does
+/// not count the file as uploaded, so a failure here is a failed upload. The
+/// call is safe to repeat, so a failure that can clear up is tried again before
+/// the whole file is sent again.
+async fn confirm_upload<R: Runtime>(
     file_id: &str,
     config: &UploadConfig,
     token: &str,
     client: &SharedHttpClient,
-    app_handle: &AppHandle,
-) -> Result<(), String> {
-    let metadata_url = format!("{}/api/sync/{}/confirm-upload", config.server_url, file_id);
-
-    debug!("Sending metadata update request to: {metadata_url}");
-
-    let response = client
-        .post(&metadata_url)
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to send metadata update for file ID '{file_id}': {e}"))?;
-
-    check_sync_response(
-        response,
-        &format!("Metadata update for file ID '{file_id}'"),
-        token,
-        app_handle,
-    )
-    .await?;
-
-    info!("Successfully updated metadata for file ID: {file_id}");
-    Ok(())
+    app_handle: &AppHandle<R>,
+    options: &UploadOptions,
+) -> Result<(), HttpFailure> {
+    let confirm_url = format!("{}/api/sync/{}/confirm-upload", config.server_url, file_id);
+    let mut attempt = 1;
+    loop {
+        let result = match client
+            .post(&confirm_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .timeout(options.confirm_timeout)
+            .send()
+            .await
+        {
+            Ok(response) => check_sync_failure(
+                response,
+                &format!("Confirming the upload of file ID '{file_id}'"),
+                token,
+                app_handle,
+            )
+            .await
+            .map(|_| ()),
+            Err(e) => Err(HttpFailure::transport(format!(
+                "Failed to confirm the upload of file ID '{file_id}': {e}"
+            ))),
+        };
+        match result {
+            Err(failure) if !failure.is_refusal() && attempt < CONFIRM_ATTEMPTS => {
+                warn!("{} (attempt {attempt}/{CONFIRM_ATTEMPTS})", failure.message);
+                sleep(options.confirm_retry_delay * attempt).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 // ── Background queue processor ──────────────────────────────────────────
 
-/// Drain up to MAX_BATCH_SIZE items that have aged past the upload delay.
-/// Items are ordered by timestamp (oldest at front), so we drain from the front.
-fn collect_ready_items(queue: &mut VecDeque<UploadItem>, delay_ms: u64) -> Vec<UploadItem> {
+fn is_ready(item: &UploadItem, now_ms: u64, delay_ms: u64) -> bool {
+    item.timestamp.saturating_add(delay_ms) <= now_ms
+}
+
+/// Take up to `limit` items that have aged past the upload delay, oldest
+/// first. An item waiting out a retry delay does not hold back the items
+/// behind it.
+fn collect_ready_items(
+    queue: &mut VecDeque<UploadItem>,
+    delay_ms: u64,
+    limit: usize,
+) -> Vec<UploadItem> {
     let now_ms = now_millis();
-
-    let count = queue
-        .iter()
-        .take(MAX_BATCH_SIZE)
-        .take_while(|item| now_ms.saturating_sub(item.timestamp) >= delay_ms)
-        .count();
-
-    let ready: Vec<UploadItem> = queue.drain(..count).collect();
-
-    if !ready.is_empty() || !queue.is_empty() {
-        debug!(
-            "Collected {} ready files for batch processing (queue remaining: {})",
-            ready.len(),
-            queue.len()
-        );
+    if !queue.iter().any(|item| is_ready(item, now_ms, delay_ms)) {
+        return Vec::new();
     }
+
+    let mut ready = Vec::new();
+    let mut waiting = VecDeque::with_capacity(queue.len());
+    for item in queue.drain(..) {
+        if ready.len() < limit && is_ready(&item, now_ms, delay_ms) {
+            ready.push(item);
+        } else {
+            waiting.push_back(item);
+        }
+    }
+    *queue = waiting;
+
+    debug!(
+        "Collected {} ready files for batch processing (queue remaining: {})",
+        ready.len(),
+        queue.len()
+    );
 
     ready
 }
@@ -635,10 +890,11 @@ fn take_batch(
     generation: &UploadQueueGeneration,
     token: Option<String>,
     delay_ms: u64,
+    limit: usize,
 ) -> Option<Batch> {
     let token = token?;
     let mut queue = queue.lock();
-    let items = collect_ready_items(&mut queue, delay_ms);
+    let items = collect_ready_items(&mut queue, delay_ms, limit);
     (!items.is_empty()).then(|| Batch {
         generation: generation.load(Ordering::SeqCst),
         token,
@@ -665,29 +921,191 @@ fn clear_queue(queue: &UploadQueue, generation: &UploadQueueGeneration) {
     queue.clear();
 }
 
-fn emit_progress(
-    upload_progress: &UploadProgressState,
-    upload_queue: &UploadQueue,
-    app_handle: &AppHandle,
-) {
-    let mut progress = upload_progress.lock();
-    progress.total_queued = upload_queue.lock().len();
-    let _ = app_handle.emit("upload_progress", &*progress);
+/// How long a file waits before its next try, on top of the upload delay.
+fn retry_backoff(retry_delay: Duration, retry_count: u32) -> Duration {
+    retry_delay * 2u32.saturating_pow(retry_count)
 }
 
-pub async fn process_upload_queue(
+/// Where each file taken off the queue ends up. Every file leaves through
+/// exactly one of these, which is what keeps the in-flight count true.
+struct UploadTracker<R: Runtime> {
+    queue: UploadQueue,
+    generation: UploadQueueGeneration,
+    progress: UploadProgressState,
+    app_handle: AppHandle<R>,
+    retry_delay: Duration,
+}
+
+impl<R: Runtime> Clone for UploadTracker<R> {
+    fn clone(&self) -> Self {
+        Self {
+            queue: self.queue.clone(),
+            generation: self.generation.clone(),
+            progress: self.progress.clone(),
+            app_handle: self.app_handle.clone(),
+            retry_delay: self.retry_delay,
+        }
+    }
+}
+
+impl<R: Runtime> UploadTracker<R> {
+    fn update(&self, change: impl FnOnce(&mut UploadProgress)) {
+        let mut progress = self.progress.lock();
+        change(&mut progress);
+        progress.total_queued = self.queue.lock().len();
+        let _ = self.app_handle.emit("upload_progress", &*progress);
+    }
+
+    fn taken(&self, count: usize) {
+        self.update(|progress| progress.in_flight += count);
+    }
+
+    /// The files are no longer in flight and are counted nowhere else: they
+    /// went back on the queue or no longer exist.
+    fn released(&self, count: usize) {
+        self.update(|progress| progress.in_flight = progress.in_flight.saturating_sub(count));
+    }
+
+    fn uploaded(&self, item: &UploadItem) {
+        let _ = self.app_handle.emit("file_uploaded", &item.relative_path);
+        let _ = self.app_handle.emit("upload_success", &item.relative_path);
+        emit_file_upload_status(&item.relative_path, STATUS_UPLOADED, None, &self.app_handle);
+        self.update(|progress| {
+            progress.total_uploaded += 1;
+            progress.in_flight = progress.in_flight.saturating_sub(1);
+        });
+    }
+
+    /// The file will not be tried again until it changes or the folder is
+    /// scanned again.
+    fn failed(&self, item: &UploadItem, error: String) {
+        error!("Upload failed for '{}': {error}", item.relative_path);
+        let _ = self
+            .app_handle
+            .emit("upload_failed", (&item.relative_path, error.clone()));
+        emit_file_upload_status(
+            &item.relative_path,
+            STATUS_FAILED,
+            Some(error),
+            &self.app_handle,
+        );
+        self.update(|progress| {
+            progress.total_failed += 1;
+            progress.in_flight = progress.in_flight.saturating_sub(1);
+        });
+    }
+
+    /// Puts the file back for another try after a delay, or gives up on it
+    /// once it has used its tries.
+    /// The file changed after it was hashed, so it starts again from the top.
+    fn changed(&self, mut item: UploadItem, batch_generation: u64) {
+        item.timestamp = now_millis();
+        emit_file_upload_status(&item.relative_path, STATUS_QUEUED, None, &self.app_handle);
+        requeue(&self.queue, &self.generation, batch_generation, [item]);
+        self.released(1);
+    }
+
+    fn retry_or_fail(&self, mut item: UploadItem, error: String, batch_generation: u64) {
+        item.retry_count += 1;
+        if item.retry_count >= MAX_RETRY_COUNT {
+            self.failed(&item, error);
+            return;
+        }
+        warn!(
+            "Upload of '{}' failed (attempt {}/{}), will retry: {error}",
+            item.relative_path, item.retry_count, MAX_RETRY_COUNT
+        );
+        item.timestamp =
+            now_millis() + retry_backoff(self.retry_delay, item.retry_count).as_millis() as u64;
+        emit_file_upload_status(&item.relative_path, STATUS_QUEUED, None, &self.app_handle);
+        requeue(&self.queue, &self.generation, batch_generation, [item]);
+        self.released(1);
+    }
+
+    /// Shows or clears the reason uploads are not getting through.
+    fn set_error(&self, error: Option<String>) {
+        if self.progress.lock().last_error != error {
+            self.update(|progress| progress.last_error = error);
+        }
+    }
+}
+
+/// The server answers in request order; the name search covers a server that
+/// does not.
+fn result_for<'a>(
+    results: &'a [FileCheckResult],
+    index: usize,
+    relative_path: &str,
+) -> Option<&'a FileCheckResult> {
+    results
+        .get(index)
+        .filter(|result| result.file_name == relative_path)
+        .or_else(|| {
+            results
+                .iter()
+                .find(|result| result.file_name == relative_path)
+        })
+}
+
+/// What to do after the server failed a request for upload URLs.
+#[derive(Debug, PartialEq)]
+enum BatchFailure {
+    /// The failure is not about these files (no network, a server error, the
+    /// session user or instrument is missing): keep them and try again later.
+    TryAgainLater,
+    /// The server refused the request and it held several files: try fewer at
+    /// a time to find the ones it refuses.
+    TrySmallerBatch(usize),
+    /// The server refused a request holding only this file.
+    FileRefused,
+}
+
+/// The server's 400 when the session user matches more than one account. It
+/// is about the session, not the files, and comes back for every file sent.
+const AMBIGUOUS_SESSION_USER_MESSAGE: &str = "Multiple users found";
+
+fn classify_batch_failure(failure: &HttpFailure, batch_size: usize) -> BatchFailure {
+    if !failure.is_refusal() || failure.message.contains(AMBIGUOUS_SESSION_USER_MESSAGE) {
+        BatchFailure::TryAgainLater
+    } else if batch_size > 1 {
+        BatchFailure::TrySmallerBatch(batch_size / 2)
+    } else {
+        BatchFailure::FileRefused
+    }
+}
+
+const MAX_TRANSIENT_DELAY: Duration = Duration::from_secs(60);
+
+#[allow(clippy::too_many_arguments)]
+pub async fn process_upload_queue<R: Runtime>(
     upload_queue: UploadQueue,
     queue_generation: UploadQueueGeneration,
     upload_config: UploadConfigState,
     upload_progress: UploadProgressState,
     session_context_state: SessionContextState,
     http_client: SharedHttpClient,
-    app_handle: AppHandle,
+    app_handle: AppHandle<R>,
+    options: UploadOptions,
 ) {
     let mut semaphore = Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_UPLOADS));
     let mut last_max_concurrent = DEFAULT_MAX_CONCURRENT_UPLOADS;
+    let mut batch_limit = MAX_BATCH_SIZE;
+    let mut transient_delay = options.retry_delay;
+
+    let hash_cache: HashCacheState = Arc::new(Mutex::new(HashCache::load(
+        options.hash_cache_path.clone(),
+    )));
+    let tracker = UploadTracker {
+        queue: upload_queue.clone(),
+        generation: queue_generation.clone(),
+        progress: upload_progress,
+        app_handle: app_handle.clone(),
+        retry_delay: options.retry_delay,
+    };
 
     loop {
+        save_hash_cache_if_due(&hash_cache).await;
+
         let config = upload_config.lock().clone();
 
         if !config.enabled {
@@ -697,230 +1115,213 @@ pub async fn process_upload_queue(
 
         // Recreate semaphore if concurrency setting changed
         if config.max_concurrent_uploads != last_max_concurrent {
-            semaphore = Arc::new(Semaphore::new(config.max_concurrent_uploads));
+            semaphore = Arc::new(Semaphore::new(config.max_concurrent_uploads.max(1)));
             last_max_concurrent = config.max_concurrent_uploads;
         }
 
-        let token = get_auth_token(&app_handle).ok().flatten();
-        let Some(batch) = take_batch(&upload_queue, &queue_generation, token, config.upload_delay_ms)
-        else {
+        // An expired token is treated like a missing one: the queue is kept
+        // until the device is paired again.
+        let token = get_auth_token(&app_handle)
+            .ok()
+            .flatten()
+            .filter(|token| !is_expired(token, now_millis() / 1000));
+        let Some(batch) = take_batch(
+            &upload_queue,
+            &queue_generation,
+            token,
+            config.upload_delay_ms,
+            batch_limit,
+        ) else {
             sleep(QUEUE_POLL_INTERVAL).await;
             continue;
         };
-        let ready_items = batch.items.clone();
+        tracker.taken(batch.items.len());
 
-        // Mark all drained items as in-flight immediately
-        let ready_count = ready_items.len();
-        {
-            let mut progress = upload_progress.lock();
-            progress.in_flight += ready_count;
-            progress.total_queued = upload_queue.lock().len();
-            let _ = app_handle.emit("upload_progress", &*progress);
+        let mut ready = Vec::new();
+        for prepared in prepare_batch_items(batch.items, &hash_cache).await {
+            match prepared {
+                Prepared::Ready(upload) => ready.push(upload),
+                Prepared::Gone => tracker.released(1),
+                Prepared::Unreadable(item, error) => {
+                    tracker.retry_or_fail(item, error, batch.generation)
+                }
+            }
         }
-
-        // Read files and prepare batch request
-        let prepared = prepare_batch_items(ready_items.clone()).await;
-
-        // Items that failed to read in prepare_batch_items are lost from in_flight
-        let prepared_count = prepared.len();
-        if prepared_count < ready_count {
-            let mut progress = upload_progress.lock();
-            progress.in_flight -= ready_count - prepared_count;
-            let _ = app_handle.emit("upload_progress", &*progress);
+        if ready.is_empty() {
+            continue;
         }
 
         // Get presigned URLs for the batch (read session context at request time)
         let session_context = session_context_state.lock().clone();
-        let batch_results =
-            match get_presigned_urls_batch(&prepared, &config, &session_context, &batch.token, &http_client, &app_handle).await {
-                Ok(results) => results,
-                Err(e) => {
-                    error!("Batch presigned request failed: {e}");
-                    {
-                        let mut progress = upload_progress.lock();
-                        progress.in_flight = progress.in_flight.saturating_sub(prepared_count);
-                        let _ = app_handle.emit("upload_progress", &*progress);
+        let results = match get_presigned_urls_batch(
+            &ready,
+            &config,
+            &session_context,
+            &batch.token,
+            &http_client,
+            &app_handle,
+            options.upload_urls_timeout,
+        )
+        .await
+        {
+            Ok(results) => {
+                batch_limit = (batch_limit * 2).min(MAX_BATCH_SIZE);
+                transient_delay = options.retry_delay;
+                tracker.set_error(None);
+                results
+            }
+            Err(failure) => {
+                error!("{}", failure.message);
+                let size = ready.len();
+                match classify_batch_failure(&failure, size) {
+                    BatchFailure::FileRefused => {
+                        tracker.failed(&ready[0].item, failure.message);
+                        sleep(BATCH_PROCESSING_DELAY).await;
                     }
-                    requeue(&upload_queue, &queue_generation, batch.generation, ready_items);
-                    sleep(RETRY_DELAY).await;
+                    BatchFailure::TrySmallerBatch(limit) => {
+                        batch_limit = limit;
+                        requeue(
+                            &upload_queue,
+                            &queue_generation,
+                            batch.generation,
+                            ready.into_iter().map(|upload| upload.item),
+                        );
+                        tracker.released(size);
+                        sleep(BATCH_PROCESSING_DELAY).await;
+                    }
+                    BatchFailure::TryAgainLater => {
+                        requeue(
+                            &upload_queue,
+                            &queue_generation,
+                            batch.generation,
+                            ready.into_iter().map(|upload| upload.item),
+                        );
+                        tracker.released(size);
+                        tracker.set_error(Some(failure.message));
+                        sleep(transient_delay).await;
+                        transient_delay = (transient_delay * 2).min(MAX_TRANSIENT_DELAY);
+                    }
+                }
+                continue;
+            }
+        };
+        let urls_issued = std::time::Instant::now();
+
+        for (index, upload) in ready.into_iter().enumerate() {
+            let Some(result) = result_for(&results, index, &upload.item.relative_path) else {
+                tracker.retry_or_fail(
+                    upload.item,
+                    "The server returned no result for this file".to_string(),
+                    batch.generation,
+                );
+                continue;
+            };
+
+            let upload_url = match (result.status.as_str(), &result.upload_url) {
+                (STATUS_EXISTS, _) => {
+                    info!(
+                        "File '{}' already exists (file_id: {}), skipping upload",
+                        upload.item.relative_path, result.file_id
+                    );
+                    tracker.uploaded(&upload.item);
                     continue;
                 }
-            };
-
-        // Process each result
-        for result in batch_results {
-            // Find the matching prepared upload
-            let prepared_upload = prepared
-                .iter()
-                .find(|(upload, _)| upload.item.relative_path == result.file_name);
-
-            let Some((prepared, _)) = prepared_upload else {
-                warn!("No matching prepared upload for: {}", result.file_name);
-                {
-                    let mut progress = upload_progress.lock();
-                    progress.in_flight = progress.in_flight.saturating_sub(1);
-                    let _ = app_handle.emit("upload_progress", &*progress);
-                }
-                continue;
-            };
-
-            if result.status == STATUS_EXISTS {
-                info!(
-                    "File '{}' already exists (file_id: {}), skipping upload",
-                    prepared.item.relative_path, result.file_id
-                );
-                let _ = app_handle.emit("file_uploaded", &prepared.item.relative_path);
-                let _ = app_handle.emit("upload_success", &prepared.item.relative_path);
-                emit_file_upload_status(
-                    &prepared.item.relative_path,
-                    STATUS_UPLOADED,
-                    None,
-                    &app_handle,
-                );
-                {
-                    let mut progress = upload_progress.lock();
-                    progress.total_uploaded += 1;
-                    progress.in_flight = progress.in_flight.saturating_sub(1);
-                    let _ = app_handle.emit("upload_progress", &*progress);
-                }
-                continue;
-            }
-
-            if result.status != STATUS_NEEDS_UPLOAD {
-                {
-                    let mut progress = upload_progress.lock();
-                    progress.in_flight = progress.in_flight.saturating_sub(1);
-                    let _ = app_handle.emit("upload_progress", &*progress);
-                }
-                continue;
-            }
-
-            let upload_url = match result.upload_url {
-                Some(url) => url,
-                None => {
-                    warn!(
-                        "File '{}' needs upload but no URL provided, re-queuing",
-                        prepared.item.relative_path
-                    );
-                    {
-                        let mut progress = upload_progress.lock();
-                        progress.in_flight = progress.in_flight.saturating_sub(1);
-                    }
-                    requeue(
-                        &upload_queue,
-                        &queue_generation,
+                (STATUS_NEEDS_UPLOAD, Some(url)) => url.clone(),
+                (STATUS_NEEDS_UPLOAD, None) => {
+                    tracker.retry_or_fail(
+                        upload.item,
+                        "The server asked for this file but gave no upload URL".to_string(),
                         batch.generation,
-                        [prepared.item.clone()],
                     );
-                    emit_progress(&upload_progress, &upload_queue, &app_handle);
+                    continue;
+                }
+                (status, _) => {
+                    let error = result.error.clone().unwrap_or_else(|| {
+                        format!("The server did not accept this file (status: {status})")
+                    });
+                    tracker.failed(&upload.item, error);
                     continue;
                 }
             };
 
             // Spawn concurrent upload task (item is already tracked as in-flight)
             let permit = semaphore.clone().acquire_owned().await.unwrap();
-            let config_clone = config.clone();
-            let client_clone = http_client.clone();
-            let app_clone = app_handle.clone();
-            let queue_clone = upload_queue.clone();
-            let generation_clone = queue_generation.clone();
+            if urls_issued.elapsed() > options.upload_url_max_age {
+                // Not a failed try: the file only waited too long for a slot.
+                requeue(
+                    &upload_queue,
+                    &queue_generation,
+                    batch.generation,
+                    [upload.item],
+                );
+                tracker.released(1);
+                continue;
+            }
+
+            let tracker = tracker.clone();
+            let config = config.clone();
+            let client = http_client.clone();
             let batch_generation = batch.generation;
             let token = batch.token.clone();
-            let progress_clone = upload_progress.clone();
             let file_id = result.file_id.clone();
-            let mut item = prepared.item.clone();
-            let file_content = prepared.file_content.clone();
-            let content_type = prepared.content_type.clone();
+            let options = options.clone();
 
             tauri::async_runtime::spawn(async move {
-                // Upload the file (PUT to presigned URL only)
-                let upload_result = upload_file_put(
-                    &item,
-                    file_content,
-                    &content_type,
-                    &upload_url,
-                    &client_clone,
-                    &app_clone,
-                )
-                .await;
+                emit_file_upload_status(
+                    &upload.item.relative_path,
+                    STATUS_UPLOADING,
+                    None,
+                    &tracker.app_handle,
+                );
+                let put =
+                    upload_file_put(&upload, &upload_url, &client, options.upload_base_timeout)
+                        .await;
 
                 // Release the permit immediately after PUT so the next upload can start
                 drop(permit);
 
-                match upload_result {
+                let outcome = match put {
                     Ok(()) => {
-                        // Metadata update runs outside the semaphore — doesn't block other uploads
-                        if let Err(e) = update_file_metadata(
+                        confirm_upload(
                             &file_id,
-                            &config_clone,
+                            &config,
                             &token,
-                            &client_clone,
-                            &app_clone,
+                            &client,
+                            &tracker.app_handle,
+                            &options,
                         )
                         .await
-                        {
-                            warn!(
-                                "Failed to update metadata for '{}' (file_id: {}): {}",
-                                item.relative_path, file_id, e
-                            );
-                        }
-
-                        debug!(
-                            "Upload completed for: {} (file_id: {})",
-                            item.relative_path, file_id
-                        );
-                        let _ = app_clone.emit("file_uploaded", &item.relative_path);
-                        let _ = app_clone.emit("upload_success", &item.relative_path);
-                        emit_file_upload_status(
-                            &item.relative_path,
-                            STATUS_UPLOADED,
-                            None,
-                            &app_clone,
-                        );
-                        {
-                            let mut progress = progress_clone.lock();
-                            progress.total_uploaded += 1;
-                            progress.in_flight = progress.in_flight.saturating_sub(1);
-                            progress.total_queued = queue_clone.lock().len();
-                            let _ = app_clone.emit("upload_progress", &*progress);
-                        }
                     }
-                    Err(e) => {
-                        item.retry_count += 1;
-                        {
-                            let mut progress = progress_clone.lock();
-                            progress.in_flight = progress.in_flight.saturating_sub(1);
-                        }
-                        if item.retry_count < MAX_RETRY_COUNT {
-                            warn!(
-                                "Upload failed for '{}' (attempt {}/{}), will retry: {}",
-                                item.relative_path, item.retry_count, MAX_RETRY_COUNT, e
-                            );
-                            item.timestamp = now_millis();
-                            requeue(&queue_clone, &generation_clone, batch_generation, [item]);
-                        } else {
-                            error!(
-                                "Upload permanently failed for '{}' after {} attempts: {}",
-                                item.relative_path, MAX_RETRY_COUNT, e
-                            );
-                            let _ =
-                                app_clone.emit("upload_failed", (&item.relative_path, e.clone()));
-                            emit_file_upload_status(
-                                &item.relative_path,
-                                STATUS_FAILED,
-                                Some(e),
-                                &app_clone,
-                            );
-                            {
-                                let mut progress = progress_clone.lock();
-                                progress.total_failed += 1;
-                            }
-                        }
-                        {
-                            let mut progress = progress_clone.lock();
-                            progress.total_queued = queue_clone.lock().len();
-                            let _ = app_clone.emit("upload_progress", &*progress);
-                        }
+                    Err(PutFailure::FileChanged) => {
+                        // Not a failed attempt: the file goes round again to
+                        // be hashed and asked about as it is now.
+                        info!(
+                            "'{}' changed while waiting to upload; checking it again",
+                            upload.item.relative_path
+                        );
+                        tracker.changed(upload.item, batch_generation);
+                        return;
+                    }
+                    Err(PutFailure::Failed(failure)) => Err(HttpFailure {
+                        // A refused PUT is usually an expired URL, which a
+                        // fresh one fixes, so it is always worth another try.
+                        status: None,
+                        ..failure
+                    }),
+                };
+                match outcome {
+                    Ok(()) => {
+                        debug!(
+                            "Upload completed for: {} (file_id: {file_id})",
+                            upload.item.relative_path
+                        );
+                        tracker.uploaded(&upload.item);
+                    }
+                    Err(failure) if failure.is_refusal() => {
+                        tracker.failed(&upload.item, failure.message)
+                    }
+                    Err(failure) => {
+                        tracker.retry_or_fail(upload.item, failure.message, batch_generation)
                     }
                 }
             });
@@ -1117,7 +1518,9 @@ pub async fn get_org_members(
             request = request.query(&[("search", q.as_str())]);
         }
     }
-    request = request.header("Authorization", format!("Bearer {token}"));
+    request = request
+        .header("Authorization", format!("Bearer {token}"))
+        .timeout(API_TIMEOUT);
 
     let response = request
         .send()
@@ -1162,7 +1565,7 @@ mod tests {
         let queue = queue_of(&["a", "b"]);
         let generation = UploadQueueGeneration::default();
 
-        assert!(take_batch(&queue, &generation, None, 0).is_none());
+        assert!(take_batch(&queue, &generation, None, 0, MAX_BATCH_SIZE).is_none());
         assert_eq!(paths(&queue), ["a", "b"]);
     }
 
@@ -1172,7 +1575,7 @@ mod tests {
     fn a_failed_batch_is_not_put_back_after_the_queue_is_cleared() {
         let queue = queue_of(&["a", "b"]);
         let generation = UploadQueueGeneration::default();
-        let batch = take_batch(&queue, &generation, Some("old".to_string()), 0).unwrap();
+        let batch = take_batch(&queue, &generation, Some("old".to_string()), 0, MAX_BATCH_SIZE).unwrap();
 
         clear_queue(&queue, &generation);
         requeue(&queue, &generation, batch.generation, batch.items);
@@ -1184,10 +1587,356 @@ mod tests {
     fn a_failed_batch_is_put_back_while_the_queue_is_unchanged() {
         let queue = queue_of(&["a", "b"]);
         let generation = UploadQueueGeneration::default();
-        let batch = take_batch(&queue, &generation, Some("old".to_string()), 0).unwrap();
+        let batch = take_batch(&queue, &generation, Some("old".to_string()), 0, MAX_BATCH_SIZE).unwrap();
 
         requeue(&queue, &generation, batch.generation, batch.items);
 
         assert_eq!(paths(&queue), ["a", "b"]);
+    }
+
+    fn patterns(patterns: &[&str]) -> Vec<String> {
+        patterns.iter().map(|pattern| pattern.to_string()).collect()
+    }
+
+    #[test]
+    fn an_ignore_pattern_applies_inside_subfolders() {
+        let ignored = patterns(&["*.tmp", ".git/**", "node_modules/**", ".DS_Store"]);
+        for path in [
+            ".DS_Store",
+            "run1/.DS_Store",
+            "node_modules/pkg/index.js",
+            "tools/node_modules/pkg/index.js",
+            "a/b/.git/config",
+            "a/scratch.tmp",
+        ] {
+            assert!(should_ignore_file(path, &ignored), "{path}");
+        }
+        for path in ["run1/data.csv", "git/config", "my.DS_Store.txt", "node_modules.txt"] {
+            assert!(!should_ignore_file(path, &ignored), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_ignore_pattern_matches_windows_separators() {
+        let ignored = patterns(&[".git/**", "raw/*.bak"]);
+        assert!(should_ignore_file(".git\\config", &ignored));
+        assert!(should_ignore_file("run1\\raw\\old.bak", &ignored));
+        assert!(!should_ignore_file("run1\\data.csv", &ignored));
+    }
+
+    fn item(path: &str, timestamp: u64) -> UploadItem {
+        UploadItem {
+            path: path.to_string(),
+            relative_path: path.to_string(),
+            timestamp,
+            retry_count: 0,
+        }
+    }
+
+    #[test]
+    fn a_file_waiting_to_retry_does_not_hold_back_the_files_behind_it() {
+        let mut queue: VecDeque<UploadItem> =
+            [item("retrying", now_millis() + 60_000), item("ready", 0)].into();
+
+        let taken = collect_ready_items(&mut queue, 0, MAX_BATCH_SIZE);
+
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].path, "ready");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].path, "retrying");
+    }
+
+    #[test]
+    fn a_batch_takes_no_more_than_its_limit_and_keeps_the_rest_in_order() {
+        let mut queue: VecDeque<UploadItem> = [item("a", 0), item("b", 0), item("c", 0)].into();
+
+        let taken = collect_ready_items(&mut queue, 0, 2);
+
+        assert_eq!(taken.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(queue.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["c"]);
+    }
+
+    fn failure(status: Option<u16>) -> HttpFailure {
+        HttpFailure {
+            status: status.map(|status| reqwest::StatusCode::from_u16(status).unwrap()),
+            message: String::new(),
+        }
+    }
+
+    // One file the server cannot accept must not block the 999 sent with it.
+    #[test]
+    fn a_refused_batch_is_narrowed_down_to_the_file_the_server_refuses() {
+        assert_eq!(
+            classify_batch_failure(&failure(Some(400)), 1000),
+            BatchFailure::TrySmallerBatch(500)
+        );
+        assert_eq!(
+            classify_batch_failure(&failure(Some(400)), 2),
+            BatchFailure::TrySmallerBatch(1)
+        );
+        assert_eq!(
+            classify_batch_failure(&failure(Some(400)), 1),
+            BatchFailure::FileRefused
+        );
+    }
+
+    // No network, a server error, or a missing session user says nothing
+    // about the files, so none of them is given up on.
+    #[test]
+    fn a_batch_that_failed_for_another_reason_is_kept_whole() {
+        for status in [None, Some(500), Some(503), Some(404), Some(403), Some(429)] {
+            for size in [1, 1000] {
+                assert_eq!(
+                    classify_batch_failure(&failure(status), size),
+                    BatchFailure::TryAgainLater,
+                    "{status:?} {size}"
+                );
+            }
+        }
+    }
+
+    // Narrowing this down would fail every queued file, one request each,
+    // for a problem with the session user.
+    #[test]
+    fn a_refusal_about_the_session_user_keeps_the_batch_whole() {
+        let refusal = HttpFailure {
+            status: Some(reqwest::StatusCode::BAD_REQUEST),
+            message: r#"Batch presigned request failed with status 400 Bad Request: {"detail": "Multiple users found for user_123"}"#.to_string(),
+        };
+        for size in [1, 1000] {
+            assert_eq!(
+                classify_batch_failure(&refusal, size),
+                BatchFailure::TryAgainLater,
+                "{size}"
+            );
+        }
+    }
+
+    fn result(file_name: &str) -> FileCheckResult {
+        FileCheckResult {
+            file_name: file_name.to_string(),
+            crc32c: None,
+            status: STATUS_EXISTS.to_string(),
+            file_id: file_name.to_string(),
+            upload_url: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_file_the_server_left_out_of_its_answer_has_no_result() {
+        let results = [result("a"), result("c")];
+
+        assert_eq!(result_for(&results, 0, "a").unwrap().file_id, "a");
+        assert!(result_for(&results, 1, "b").is_none());
+        assert_eq!(result_for(&results, 2, "c").unwrap().file_id, "c");
+    }
+
+    // What the server sends for a path that is too long: no file id or URL.
+    #[test]
+    fn a_rejected_file_in_the_servers_answer_is_readable() {
+        let response: GetPresignedBatchResponse = serde_json::from_str(
+            r#"{"success": true, "message": "Processed 1 files", "files": [
+                {"file_name": "a", "crc32c": "x", "status": "rejected", "file_id": "",
+                 "upload_url": null, "error": "Path is too long"}]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(response.files[0].status, "rejected");
+        assert_eq!(response.files[0].error.as_deref(), Some("Path is too long"));
+    }
+
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn new(content: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "labric-sync-upload-test-{}-{}",
+                std::process::id(),
+                now_millis() as u128 * 1000 + rand_suffix()
+            ));
+            std::fs::write(&path, content).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> String {
+            self.0.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn rand_suffix() -> u128 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::SeqCst) as u128
+    }
+
+    fn empty_cache() -> HashCacheState {
+        Arc::new(Mutex::new(HashCache::default()))
+    }
+
+    // The standard CRC32C check value, as the base64 big-endian form the
+    // server compares against.
+    #[test]
+    fn a_file_is_hashed_as_the_server_expects() {
+        let file = TempFile::new(b"123456789");
+        assert_eq!(hash_file(&file.path()).unwrap(), "4waSgw==");
+    }
+
+    #[tokio::test]
+    async fn a_file_is_prepared_with_its_hash_and_the_hash_is_remembered() {
+        let file = TempFile::new(b"123456789");
+        let cache = empty_cache();
+
+        let Prepared::Ready(upload) = prepare_item(item(&file.path(), 0), &cache).await else {
+            panic!("the file should be ready to upload");
+        };
+
+        assert_eq!(upload.check.crc32c.as_deref(), Some("4waSgw=="));
+        assert_eq!(cache.lock().entries[&file.path()].crc32c, "4waSgw==");
+        assert!(cache.lock().dirty);
+    }
+
+    // An unchanged file is not read again: the hash comes from the cache.
+    #[tokio::test]
+    async fn an_unchanged_file_is_not_read_again() {
+        let file = TempFile::new(b"123456789");
+        let metadata = std::fs::metadata(&file.0).unwrap();
+        let cache = empty_cache();
+        cache.lock().insert(
+            file.path(),
+            CachedHash {
+                size: metadata.len(),
+                modified_ns: modified_ns(&metadata),
+                crc32c: "from-cache".to_string(),
+            },
+        );
+
+        let Prepared::Ready(upload) = prepare_item(item(&file.path(), 0), &cache).await else {
+            panic!("the file should be ready to upload");
+        };
+
+        assert_eq!(upload.check.crc32c.as_deref(), Some("from-cache"));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changed_size_is_read_again() {
+        let file = TempFile::new(b"123456789");
+        let metadata = std::fs::metadata(&file.0).unwrap();
+        let cache = empty_cache();
+        cache.lock().insert(
+            file.path(),
+            CachedHash {
+                size: metadata.len() + 1,
+                modified_ns: modified_ns(&metadata),
+                crc32c: "stale".to_string(),
+            },
+        );
+
+        let Prepared::Ready(upload) = prepare_item(item(&file.path(), 0), &cache).await else {
+            panic!("the file should be ready to upload");
+        };
+
+        assert_eq!(upload.check.crc32c.as_deref(), Some("4waSgw=="));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_file_is_gone_rather_than_failed() {
+        let path = TempFile::new(b"x").path();
+
+        let prepared = prepare_item(item(&path, 0), &empty_cache()).await;
+
+        assert!(matches!(prepared, Prepared::Gone));
+    }
+
+    #[test]
+    fn the_hash_cache_survives_a_restart() {
+        let file = TempFile::new(b"");
+        let mut cache = HashCache::load(Some(file.0.clone()));
+        cache.insert(
+            "/data/a.csv".to_string(),
+            CachedHash {
+                size: 9,
+                modified_ns: 42,
+                crc32c: "4waSgw==".to_string(),
+            },
+        );
+        let (path, bytes) = cache.take_due_save().expect("a changed cache is due a save");
+        std::fs::write(path, bytes).unwrap();
+        assert!(cache.take_due_save().is_none(), "nothing changed since the save");
+
+        let reloaded = HashCache::load(Some(file.0.clone()));
+
+        assert_eq!(reloaded.get("/data/a.csv", 9, 42).as_deref(), Some("4waSgw=="));
+        assert_eq!(reloaded.get("/data/a.csv", 10, 42), None);
+        assert_eq!(reloaded.get("/data/a.csv", 9, 43), None);
+    }
+
+    #[test]
+    fn each_retry_waits_longer_than_the_last() {
+        assert!(retry_backoff(RETRY_DELAY, 2) > retry_backoff(RETRY_DELAY, 1));
+    }
+
+    // Storage refuses a signed-URL upload it cannot size, so the streamed body
+    // must still go out with its length rather than chunked.
+    #[tokio::test]
+    async fn a_file_is_streamed_to_storage_with_its_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let content = vec![b'x'; 3 * HASH_READ_BUFFER_BYTES + 17];
+        let file = TempFile::new(&content);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upload", listener.local_addr().unwrap());
+        let expected = content.len();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..read]);
+                let head_end = request.windows(4).position(|w| w == b"\r\n\r\n");
+                if read == 0 || head_end.is_some_and(|end| request.len() >= end + 4 + expected) {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            request
+        });
+
+        let upload = PreparedUpload {
+            item: item(&file.path(), 0),
+            content_type: "text/csv".to_string(),
+            check: FileCheckItem {
+                file_name: "a.csv".to_string(),
+                content_type: "text/csv".to_string(),
+                crc32c: None,
+                file_created_at: None,
+                file_modified_at: None,
+            },
+            size: expected as u64,
+            modified_ns: modified_ns(&std::fs::metadata(file.path()).unwrap()),
+        };
+        let client = crate::http_client::create_shared_client();
+        assert!(
+            upload_file_put(&upload, &url, &client, Duration::from_secs(30))
+                .await
+                .is_ok()
+        );
+
+        let request = server.await.unwrap();
+        let head_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&request[..head_end]).to_lowercase();
+        assert!(head.contains(&format!("content-length: {expected}")), "{head}");
+        assert!(head.contains("content-type: text/csv"), "{head}");
+        assert!(!head.contains("transfer-encoding"), "{head}");
+        assert_eq!(&request[head_end + 4..], &content[..]);
     }
 }

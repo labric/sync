@@ -381,3 +381,106 @@ fn stop_arriving_mid_scan_aborts_start_without_queueing() {
         }
     }
 }
+
+// A link back up the tree used to send the scan round the loop for ever.
+#[cfg(unix)]
+#[test]
+fn scan_does_not_follow_a_link_back_into_the_folder() {
+    let app = mock_app();
+    let dir = fixture_folder();
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("loop")).unwrap();
+
+    let files = scan_folder_contents(&dir.path_str(), app.handle(), &|| false)
+        .expect("scan failed")
+        .expect("scan should not be superseded");
+
+    assert!(
+        files.iter().all(|file| !file.contains("loop")),
+        "files reached through the loop: {files:?}"
+    );
+}
+
+// One protected subfolder used to fail the whole start.
+#[cfg(unix)]
+#[test]
+fn scan_skips_a_subfolder_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let app = mock_app();
+    let dir = fixture_folder();
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("hidden.txt"), "x").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let result = scan_folder_contents(&dir.path_str(), app.handle(), &|| false);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let files = result
+        .expect("an unreadable subfolder should not fail the scan")
+        .expect("scan should not be superseded");
+    assert!(!files.is_empty(), "the readable files should still be found");
+    assert!(files.iter().all(|file| !file.contains("hidden.txt")));
+}
+
+#[test]
+fn scan_fails_when_the_watched_folder_itself_cannot_be_read() {
+    let app = mock_app();
+    let missing = std::env::temp_dir().join(format!("labric-sync-missing-{}", Uuid::new_v4()));
+
+    let result = scan_folder_contents(&missing.to_string_lossy(), app.handle(), &|| false);
+
+    assert!(result.is_err());
+}
+
+// The watcher used to start only once the scan had finished, so a file that
+// appeared in a folder the scan had already listed was seen by neither.
+#[test]
+fn a_file_created_while_the_scan_is_running_is_queued() {
+    use tauri::Listener;
+
+    let app = mock_app();
+    let dir = TempDir::new();
+    fs::write(dir.path().join("a.txt"), "a").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub").join("b.txt"), "b").unwrap();
+
+    // The scan lists the whole watched folder before it enters `sub`, so a
+    // file created at the top when it reports `sub/b.txt` is one it will not see.
+    let late = dir.path().join("late.txt");
+    let created = Arc::new(AtomicUsize::new(0));
+    {
+        let (late, created) = (late.clone(), created.clone());
+        app.listen("file_change", move |event| {
+            if event.payload().contains("b.txt") && created.fetch_add(1, Ordering::SeqCst) == 0 {
+                fs::write(&late, "late").unwrap();
+            }
+        });
+    }
+
+    let queue = empty_queue();
+    let generation: WatchGeneration = Arc::new(AtomicU64::new(1));
+    // Held to the end of the test: dropping it stops the watcher
+    let watcher_state: WatcherState = Arc::new(Mutex::new(None));
+    let outcome = start_watching_impl(
+        dir.path_str(),
+        app.handle(),
+        &watcher_state,
+        &queue,
+        &default_config(),
+        &Arc::new(Mutex::new(None)),
+        &generation,
+        1,
+    )
+    .expect("start failed");
+    assert!(matches!(outcome, WatchStartOutcome::Started));
+    assert!(created.load(Ordering::SeqCst) > 0, "the file was never created");
+    assert!(late.exists());
+
+    let is_queued = || queued_paths(&queue).iter().any(|path| path.ends_with("late.txt"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !is_queued() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(is_queued(), "queued: {:?}", queued_paths(&queue));
+}

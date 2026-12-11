@@ -18,6 +18,7 @@ import {
   CloudCheck,
   ArrowUp,
   Search,
+  TriangleAlert,
   UserIcon,
 } from "lucide-react";
 
@@ -343,6 +344,9 @@ export default function Simple() {
         await invoke("start_watching", { folderPath });
       } catch (err) {
         console.error("Failed to start watching:", err);
+        // Nothing is being watched, so don't leave the folder showing as if it were
+        setSelectedFolder("");
+        toast.error("Could not watch this folder", { description: String(err) });
       }
     } catch (err) {
       console.error("Failed to select folder:", err);
@@ -497,7 +501,8 @@ export default function Simple() {
                   <FileChangeRow
                     key={change.path}
                     change={change}
-                    status={getUploadStatus(change.path)}
+                    // A deleted file's last upload status no longer describes it
+                    status={change.event_type === "deleted" ? undefined : getUploadStatus(change.path)}
                     selectedFolder={selectedFolder}
                   />
                 ))
@@ -545,6 +550,19 @@ export default function Simple() {
           </Tooltip>
         </div>
         <div className="flex items-center space-x-4">
+          {progress?.last_error && (
+            <Tooltip>
+              <TooltipTrigger>
+                <span className="flex items-center gap-2 text-warning">
+                  <TriangleAlert className="h-3 w-3" />
+                  <span>Uploads waiting to retry</span>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent collisionPadding={8} className="max-w-sm break-words">
+                {progress.last_error}
+              </TooltipContent>
+            </Tooltip>
+          )}
           {syncProgress && (
             <span className="flex items-center gap-2">
               {syncProgress.kind === "syncing" ? (
