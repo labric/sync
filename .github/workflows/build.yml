@@ -232,6 +232,11 @@ jobs:
             platform: ubuntu-22.04
           - name: Windows-x64
             platform: windows-latest
+          # Most people run Sync on older Windows machines, so the same
+          # installer is also checked on the oldest Windows runner there is.
+          - name: Windows-x64 on Windows Server 2022
+            package: Windows-x64
+            platform: windows-2022
     runs-on: ${{ matrix.platform }}
     env:
       NO_PROXY: platform.labric.co
@@ -243,7 +248,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: pairing-${{ matrix.name }}
+          name: pairing-${{ matrix.package || matrix.name }}
           path: ${{ runner.temp }}/pairing-package
 
       - name: Install Rust (stable)
