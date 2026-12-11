@@ -93,7 +93,8 @@ jobs:
         run: reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /f
 
       - name: Run Rust tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+        # Every test file runs even after one fails, so one run shows every failure.
+        run: cargo test --locked --no-fail-fast --manifest-path src-tauri/Cargo.toml
 
       - name: Lint Rust code
         if: runner.os == 'Linux'
