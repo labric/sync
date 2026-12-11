@@ -327,7 +327,7 @@ function Login() {
             Enter this code at{" "}
             <button
               onClick={handleOpenPairPage}
-              className="text-accent-foreground hover:underline cursor-pointer bg-transparent border-none p-0"
+              className="text-brand hover:underline cursor-pointer bg-transparent border-none p-0"
             >
               labric.co/pair
             </button>

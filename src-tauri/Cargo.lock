@@ -2445,7 +2445,7 @@ dependencies = [
 
 [[package]]
 name = "labric-sync"
-version = "0.2.20"
+version = "0.2.23"
 dependencies = [
  "base64 0.21.7",
  "chrono",

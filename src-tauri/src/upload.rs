@@ -213,6 +213,16 @@ struct PreparedUpload {
     item: UploadItem,
     content_type: String,
     check: FileCheckItem,
+    /// What the file looked like when `check` was made from it
+    size: u64,
+    modified_ns: u64,
+}
+
+enum PutFailure {
+    /// The file is no longer the one that was hashed, so the upload URL made
+    /// for that hash must not be used for it.
+    FileChanged,
+    Failed(HttpFailure),
 }
 
 // ── Small helpers ───────────────────────────────────────────────────────
@@ -604,6 +614,8 @@ async fn prepare_item(item: UploadItem, cache: &HashCacheState) -> Prepared {
         item,
         content_type,
         check,
+        size,
+        modified_ns: modified,
     })
 }
 
@@ -716,7 +728,7 @@ async fn upload_file_put(
     upload_url: &str,
     client: &SharedHttpClient,
     base_timeout: Duration,
-) -> Result<(), HttpFailure> {
+) -> Result<(), PutFailure> {
     let item = &upload.item;
     info!(
         "Starting upload for file: {} (attempt: {})",
@@ -725,13 +737,18 @@ async fn upload_file_put(
     );
 
     let unreadable = |e: std::io::Error| {
-        HttpFailure::transport(format!(
+        PutFailure::Failed(HttpFailure::transport(format!(
             "Could not read '{}' to upload it: {e}",
             item.relative_path
-        ))
+        )))
     };
     let file = tokio::fs::File::open(&item.path).await.map_err(unreadable)?;
-    let size = file.metadata().await.map_err(unreadable)?.len();
+    // Checked on the open file, so what is streamed is what was checked
+    let metadata = file.metadata().await.map_err(unreadable)?;
+    let size = metadata.len();
+    if size != upload.size || modified_ns(&metadata) != upload.modified_ns {
+        return Err(PutFailure::FileChanged);
+    }
 
     let response = client
         .put(upload_url)
@@ -744,13 +761,15 @@ async fn upload_file_put(
         .send()
         .await
         .map_err(|e| {
-            HttpFailure::transport(format!(
+            PutFailure::Failed(HttpFailure::transport(format!(
                 "Failed to upload file '{}' to presigned URL: {e}",
                 item.relative_path
-            ))
+            )))
         })?;
 
-    check_response(response, &format!("Upload for '{}'", item.relative_path)).await?;
+    check_response(response, &format!("Upload for '{}'", item.relative_path))
+        .await
+        .map_err(PutFailure::Failed)?;
 
     info!(
         "Successfully uploaded file: {} ({size} bytes)",
@@ -960,6 +979,14 @@ impl<R: Runtime> UploadTracker<R> {
 
     /// Puts the file back for another try after a delay, or gives up on it
     /// once it has used its tries.
+    /// The file changed after it was hashed, so it starts again from the top.
+    fn changed(&self, mut item: UploadItem, batch_generation: u64) {
+        item.timestamp = now_millis();
+        emit_file_upload_status(&item.relative_path, STATUS_QUEUED, None, &self.app_handle);
+        requeue(&self.queue, &self.generation, batch_generation, [item]);
+        self.released(1);
+    }
+
     fn retry_or_fail(&self, mut item: UploadItem, error: String, batch_generation: u64) {
         item.retry_count += 1;
         if item.retry_count >= MAX_RETRY_COUNT {
@@ -1015,8 +1042,12 @@ enum BatchFailure {
     FileRefused,
 }
 
+/// The server's 400 when the session user matches more than one account. It
+/// is about the session, not the files, and comes back for every file sent.
+const AMBIGUOUS_SESSION_USER_MESSAGE: &str = "Multiple users found";
+
 fn classify_batch_failure(failure: &HttpFailure, batch_size: usize) -> BatchFailure {
-    if !failure.is_refusal() {
+    if !failure.is_refusal() || failure.message.contains(AMBIGUOUS_SESSION_USER_MESSAGE) {
         BatchFailure::TryAgainLater
     } else if batch_size > 1 {
         BatchFailure::TrySmallerBatch(batch_size / 2)
@@ -1243,7 +1274,17 @@ pub async fn process_upload_queue<R: Runtime>(
                         )
                         .await
                     }
-                    Err(failure) => Err(HttpFailure {
+                    Err(PutFailure::FileChanged) => {
+                        // Not a failed attempt: the file goes round again to
+                        // be hashed and asked about as it is now.
+                        info!(
+                            "'{}' changed while waiting to upload; checking it again",
+                            upload.item.relative_path
+                        );
+                        tracker.changed(upload.item, batch_generation);
+                        return;
+                    }
+                    Err(PutFailure::Failed(failure)) => Err(HttpFailure {
                         // A refused PUT is usually an expired URL, which a
                         // fresh one fixes, so it is always worth another try.
                         status: None,
@@ -1689,6 +1730,23 @@ mod tests {
         }
     }
 
+    // Narrowing this down would fail every queued file, one request each,
+    // for a problem with the session user.
+    #[test]
+    fn a_refusal_about_the_session_user_keeps_the_batch_whole() {
+        let refusal = HttpFailure {
+            status: Some(reqwest::StatusCode::BAD_REQUEST),
+            message: r#"Batch presigned request failed with status 400 Bad Request: {"detail": "Multiple users found for user_123"}"#.to_string(),
+        };
+        for size in [1, 1000] {
+            assert_eq!(
+                classify_batch_failure(&refusal, size),
+                BatchFailure::TryAgainLater,
+                "{size}"
+            );
+        }
+    }
+
     fn result(file_name: &str) -> FileCheckResult {
         FileCheckResult {
             file_name: file_name.to_string(),
@@ -1898,11 +1956,15 @@ mod tests {
                 file_created_at: None,
                 file_modified_at: None,
             },
+            size: expected as u64,
+            modified_ns: modified_ns(&std::fs::metadata(file.path()).unwrap()),
         };
         let client = crate::http_client::create_shared_client();
-        upload_file_put(&upload, &url, &client, Duration::from_secs(30))
-            .await
-            .unwrap();
+        assert!(
+            upload_file_put(&upload, &url, &client, Duration::from_secs(30))
+                .await
+                .is_ok()
+        );
 
         let request = server.await.unwrap();
         let head_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap();

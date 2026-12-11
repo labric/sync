@@ -542,7 +542,7 @@ export default function Simple() {
           )}
           <SessionContextSheet>
             {sessionActive ? (
-              <button className="flex items-center gap-1.5 px-2 py-0.5 rounded-sm bg-accent-foreground/10 text-accent-foreground text-xs cursor-pointer">
+              <button className="flex items-center gap-1.5 px-2 py-0.5 rounded-sm bg-brand/10 text-brand text-xs cursor-pointer">
                 <UserIcon className="w-3 h-3" />
                 <span>Session active</span>
                 {sessionTimeRemaining != null && (

@@ -19,8 +19,8 @@ use tauri::Manager;
 use uuid::Uuid;
 
 use labric_sync_lib::{
-    change_type, is_create_or_rename, queue_files_in_new_folder, start_watching_impl, under_chosen_folder,
-    FileChangeLog, UploadConfig, UploadConfigState, UploadQueue, UploadStatusLog, WalkedFolders, WatchGeneration,
+    change_type, is_create_or_rename, queue_files_in_new_folder, start_watching_impl, FileChangeLog,
+    UploadConfig, UploadConfigState, UploadQueue, UploadStatusLog, WalkedFolders, WatchGeneration,
     WatchStartOutcome, WatcherState,
 };
 
@@ -102,8 +102,10 @@ impl Watched {
         self.app.state::<FileChangeLog>().lock().clear();
     }
 
+    /// A `/`-separated path under the folder, with the separator the
+    /// operating system reports paths in.
     fn path(&self, relative: &str) -> PathBuf {
-        self.folder.join(relative)
+        relative.split('/').fold(self.folder.clone(), |path, part| path.join(part))
     }
 
     fn queued(&self) -> Vec<String> {
@@ -542,6 +544,8 @@ fn a_change_is_named_by_whether_the_path_is_still_there() {
 #[cfg(unix)]
 #[test]
 fn a_path_reported_by_its_real_location_is_read_under_the_chosen_folder() {
+    use labric_sync_lib::under_chosen_folder;
+
     let chosen = Path::new("/tmp/data");
     let real = Path::new("/private/tmp/data");
     let under = |path: &str, real: Option<&Path>| {

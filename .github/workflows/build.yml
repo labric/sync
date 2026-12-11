@@ -5,9 +5,41 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: package-${{ github.ref }}
+  # A release build on main always runs to the end.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Packaging takes several minutes, so a pull request is packaged only when it
+  # changes something that shapes the package. Main is always packaged.
+  scope:
+    name: Decide whether to package
+    if: github.event_name == 'pull_request'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      package: ${{ steps.scope.outputs.package }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # The merge commit and its parents: the base branch and the pull request.
+          fetch-depth: 2
+
+      - name: Compare the pull request with its base
+        id: scope
+        # Named so a failure of the script fails the step: the default shell
+        # would let `tee` hide it and packaging would be skipped.
+        shell: bash
+        run: .github/scripts/package-scope.sh HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
+
   publish:
     if: github.event_name == 'push'
+    timeout-minutes: 45
     permissions:
       contents: write
     strategy: &build_matrix
@@ -46,6 +78,7 @@ jobs:
       - uses: ./.github/actions/setup-build
         with:
           target: ${{ matrix.target }}
+          cache-key: ${{ matrix.name }}
 
       # ---------- macOS signing ----------
       - name: Import Apple Developer certificate
@@ -146,10 +179,13 @@ jobs:
           paths: ${{ steps.tauri.outputs.artifactPaths }}
 
   package-pr:
-    if: github.event_name == 'pull_request'
+    needs: scope
+    if: needs.scope.outputs.package == 'true'
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy: *build_matrix
+    # The release build's runners, so pull requests start from main's build cache.
     runs-on: ${{ matrix.platform }}
 
     steps:
@@ -160,6 +196,7 @@ jobs:
       - uses: ./.github/actions/setup-build
         with:
           target: ${{ matrix.target }}
+          cache-key: ${{ matrix.name }}
 
       - name: Build unsigned packages
         uses: tauri-apps/tauri-action@v0
@@ -175,9 +212,10 @@ jobs:
 
   packaged-pairing:
     name: Packaged pairing (${{ matrix.name }})
-    needs: [publish, package-pr]
+    needs: [scope, publish, package-pr]
     # Check available packages even if another architecture failed to build.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.scope.outputs.package == 'true') }}
+    timeout-minutes: 15
     permissions:
       contents: read
     strategy:
@@ -187,13 +225,21 @@ jobs:
           - name: macOS-arm64
             platform: macos-latest
             arch: arm64
+          # The Intel package runs under Rosetta on Apple silicon. Homebrew
+          # often has no prebuilt tools for Intel Macs and builds them from
+          # source, which takes longer than this job is given.
           - name: macOS-x64
-            platform: macos-15-intel
+            platform: macos-latest
             arch: x86_64
           - name: Linux-x64
             platform: ubuntu-22.04
           - name: Windows-x64
             platform: windows-latest
+          # Most people run Sync on older Windows machines, so the same
+          # installer is also checked on the oldest Windows runner there is.
+          - name: Windows-x64 on Windows Server 2022
+            package: Windows-x64
+            platform: windows-2022
     runs-on: ${{ matrix.platform }}
     env:
       NO_PROXY: platform.labric.co
@@ -205,7 +251,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: pairing-${{ matrix.name }}
+          name: pairing-${{ matrix.package || matrix.name }}
           path: ${{ runner.temp }}/pairing-package
 
       - name: Install Rust (stable)
@@ -238,6 +284,11 @@ jobs:
 
       - name: Install macOS desktop dependencies
         if: runner.os == 'macOS'
+        timeout-minutes: 5
+        env:
+          # Updating Homebrew itself is slow and has hung this job before.
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install imagemagick tesseract
 
       - name: Install Windows desktop dependencies
@@ -271,6 +322,8 @@ jobs:
           executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$bundle/Contents/Info.plist")
           app="$bundle/Contents/MacOS/$executable"
           lipo "$app" -verify_arch "$PACKAGE_ARCH"
+          # Fails here, with a clear reason, if the runner cannot run this package.
+          arch "-$PACKAGE_ARCH" /usr/bin/true
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             codesign --verify --deep --strict "$bundle"
           fi
