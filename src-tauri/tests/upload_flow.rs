@@ -813,6 +813,42 @@ async fn a_file_that_waited_too_long_for_a_slot_asks_for_a_fresh_url() {
     assert_eq!(sync.server.count(|r| r.is_put()), 2, "no file was sent to a stale URL");
 }
 
+// The upload URL is made for the hash of the file as it was read. A file that
+// changes while it waits for a slot must be read and asked about again, not
+// sent to that URL with different content.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_changes_while_waiting_for_a_slot_is_checked_again() {
+    let _guard = ONE_AT_A_TIME.lock().await;
+    let puts = Arc::new(AtomicUsize::new(0));
+    let first_put_started = puts.clone();
+    let server = Server::start(move |request, url| {
+        if request.is_put() && puts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Reply::status(200, "").after(Duration::from_millis(900));
+        }
+        healthy(request, url)
+    });
+    // One upload at a time, so the second file waits for the slow first one
+    let sync = Harness::start_with(server, Some(token(FAR_FUTURE)), fast_options(), 1);
+    sync.add_files(&[("a.csv", &b"a"[..]), ("b.csv", &b"before"[..])]);
+
+    sync.wait_for("the first upload to start", || {
+        first_put_started.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    sync.dir.write("b.csv", b"after the change");
+
+    let progress = sync.settled(2).await;
+
+    assert_eq!((progress.total_uploaded, progress.total_failed), (2, 0));
+    let bodies: Vec<Vec<u8>> = sync.server.puts().into_iter().map(|r| r.body).collect();
+    assert_eq!(bodies, vec![b"a".to_vec(), b"after the change".to_vec()]);
+    assert_eq!(
+        sync.server.count(|r| r.is_upload_urls()),
+        2,
+        "the changed file was asked about again"
+    );
+}
+
 // ── Confirming an upload ────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
