@@ -251,7 +251,13 @@ const WALKED_FOLDER_MEMORY: Duration = Duration::from_secs(60);
 /// moved out, added to, and moved back is walked again.
 #[doc(hidden)]
 #[derive(Default)]
-pub struct WalkedFolders(HashMap<PathBuf, (FolderIdentity, Instant)>);
+pub struct WalkedFolders {
+    folders: HashMap<PathBuf, (FolderIdentity, Instant)>,
+    /// When the folders walked too long ago were last dropped. Done now and
+    /// then, not on every appearance: copying in a tree of many folders would
+    /// otherwise go through all of them once for each.
+    swept: Option<Instant>,
+}
 
 /// What tells one folder from another that has the same path. Where the
 /// platform gives nothing to go by, no folder is ever taken for one already
@@ -275,18 +281,23 @@ fn folder_identity(_path: &Path) -> Option<FolderIdentity> {
 
 impl WalkedFolders {
     /// Whether to walk the folder that has appeared at `path`; if so, it is
-    /// remembered as walked from now.
+    /// remembered as walked from now. Only to be asked about folders, so that
+    /// the files of a large copy are not all remembered too.
     pub fn should_walk(&mut self, path: &str) -> bool {
         let now = Instant::now();
-        self.0.retain(|_, (_, walked)| now.duration_since(*walked) < WALKED_FOLDER_MEMORY);
+        let remembered = |walked: Instant| now.duration_since(walked) < WALKED_FOLDER_MEMORY;
+        if self.swept.is_none_or(|swept| !remembered(swept)) {
+            self.folders.retain(|_, (_, walked)| remembered(*walked));
+            self.swept = Some(now);
+        }
         let path = PathBuf::from(path);
         let Some(identity) = folder_identity(&path) else {
             return true;
         };
-        match self.0.get(&path) {
-            Some((walked, _)) if *walked == identity => false,
+        match self.folders.get(&path) {
+            Some((walked, at)) if *walked == identity && remembered(*at) => false,
             _ => {
-                self.0.insert(path, (identity, now));
+                self.folders.insert(path, (identity, now));
                 true
             }
         }
@@ -295,18 +306,23 @@ impl WalkedFolders {
     /// Forget `path` and everything inside it: it has been reported gone.
     pub fn forget(&mut self, path: &str) {
         let gone = Path::new(path);
-        self.0.retain(|walked, _| !walked.starts_with(gone));
+        self.folders.retain(|walked, _| !walked.starts_with(gone));
     }
 }
 
 /// Whether the watcher is saying a path came to be under this name: it was
 /// created, or renamed or moved to here. The other changes it reports (to a
-/// path's content or its details) leave what is inside a folder where it was.
+/// path's content or its details, or that this is the name it was renamed
+/// from) leave what is inside a folder where it was.
 #[doc(hidden)]
 pub fn is_create_or_rename(kind: &notify::EventKind) -> bool {
-    use notify::event::ModifyKind;
+    use notify::event::{ModifyKind, RenameMode};
     use notify::EventKind::{Create, Modify};
-    matches!(kind, Create(_) | Modify(ModifyKind::Name(_)))
+    match kind {
+        Create(_) => true,
+        Modify(ModifyKind::Name(mode)) => *mode != RenameMode::From,
+        _ => false,
+    }
 }
 
 // Public (doc-hidden) so integration tests can exercise the supersede logic
@@ -357,6 +373,13 @@ pub fn start_watching_impl<R: tauri::Runtime>(
                 return;
             }
         };
+
+        // Linux also reports a file being opened, read and closed. None of
+        // those is a change, and the close that follows every write would
+        // otherwise be the last thing the window hears about the file.
+        if matches!(event.kind, notify::EventKind::Access(_)) {
+            return;
+        }
 
         for path in event.paths {
             let path = under_chosen_folder(path, &chosen_folder, real_folder.as_deref());
@@ -465,7 +488,7 @@ pub fn start_watching_impl<R: tauri::Runtime>(
                 // Only for a folder that has just appeared under this name: a
                 // later change to the folder itself (its permissions, say)
                 // must not walk what may be a very large folder again.
-                if appeared && walked.should_walk(&file_path) {
+                if appeared && Path::new(&file_path).is_dir() && walked.should_walk(&file_path) {
                     queue_files_in_new_folder(
                         &file_path,
                         &folder_path_clone,
@@ -529,9 +552,26 @@ fn walk_folder<R: tauri::Runtime>(
     // Folders already walked, by their real location, so a link that points
     // back up the tree is not followed round and round.
     let mut visited = HashSet::new();
-    if let Ok(real_root) = fs::canonicalize(&root) {
-        visited.insert(real_root);
+    let real_root = fs::canonicalize(&root).ok();
+    if let Some(real_root) = &real_root {
+        visited.insert(real_root.clone());
     }
+    // Walking a folder inside the watched folder, a link may lead out of it
+    // to somewhere else in the watched folder, which the initial scan has
+    // been through and this walk has not: a folder the new one is inside
+    // (`new/back -> ..`), or one beside it. Following it would list files that
+    // are already there a second time, as new ones, under the link.
+    let real_watched = if walk_path == folder_path {
+        None
+    } else {
+        fs::canonicalize(folder_path).ok()
+    };
+    let leads_elsewhere_in_watched_folder = |real: &Path| match (&real_root, &real_watched) {
+        (Some(real_root), Some(real_watched)) => {
+            real_root.starts_with(real) || (real.starts_with(real_watched) && !real.starts_with(real_root))
+        }
+        _ => false,
+    };
 
     while let Some(dir) = dirs_to_visit.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -569,7 +609,8 @@ fn walk_folder<R: tauri::Runtime>(
                 upload::emit_file_upload_status(&relative_path, upload::STATUS_DIRECTORY, None, app_handle);
                 let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
                 let already_walked = is_link
-                    && fs::canonicalize(&path).is_ok_and(|real| !visited.insert(real));
+                    && fs::canonicalize(&path)
+                        .is_ok_and(|real| leads_elsewhere_in_watched_folder(&real) || !visited.insert(real));
                 if already_walked {
                     log::warn!("Not following {path:?}: it links to a folder already scanned");
                 } else {

@@ -317,6 +317,8 @@ fn only_a_create_or_a_rename_says_a_path_appeared() {
     for mode in [RenameMode::Any, RenameMode::To, RenameMode::Both] {
         assert!(is_create_or_rename(&Modify(ModifyKind::Name(mode))));
     }
+    // The name it was renamed from: the opposite of appearing
+    assert!(!is_create_or_rename(&Modify(ModifyKind::Name(RenameMode::From))));
 
     for kind in [
         Modify(ModifyKind::Metadata(MetadataKind::Permissions)),
@@ -413,7 +415,8 @@ fn queue_new_folder(
         app.handle(),
         is_superseded,
     );
-    let mut queued: Vec<String> = queue.lock().iter().map(|item| item.relative_path.clone()).collect();
+    // Windows separates the folders of a path its own way
+    let mut queued: Vec<String> = queue.lock().iter().map(|item| item.relative_path.replace('\\', "/")).collect();
     queued.sort();
     queued
 }
@@ -471,6 +474,32 @@ fn a_new_link_to_a_folder_it_is_inside_is_not_followed() {
     let queued = queue_new_folder(&dir, "new/back", &app, &queue, UploadConfig::default(), &|| false);
 
     assert!(queued.is_empty(), "{queued:?}");
+}
+
+// ...nor a link, inside the new folder, that leads out of it to somewhere
+// else in the watched folder: those files are already there, and following
+// it would queue them again as new ones under the link.
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_new_folder_to_elsewhere_in_the_watched_folder_is_not_followed() {
+    let (dir, app, queue) = new_folder_fixture();
+    fs::create_dir(dir.path().join("old")).unwrap();
+    fs::write(dir.path().join("old/already.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("new/to-watched")).unwrap();
+    std::os::unix::fs::symlink("..", dir.path().join("new/deeper/up")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("old"), dir.path().join("new/beside")).unwrap();
+    // A link that stays inside the new folder is followed as the scan would
+    fs::create_dir(dir.path().join("new/deeper/kept")).unwrap();
+    fs::write(dir.path().join("new/deeper/kept/k.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("new/deeper/kept"), dir.path().join("new/within")).unwrap();
+
+    let queued = queue_new_folder(&dir, "new", &app, &queue, UploadConfig::default(), &|| false);
+
+    let under_a_link = |path: &&String| ["to-watched", "/up/", "beside"].iter().any(|link| path.contains(link));
+    assert_eq!(queued.iter().filter(under_a_link).collect::<Vec<_>>(), Vec::<&String>::new());
+    assert!(queued.contains(&"new/top.txt".to_string()));
+    assert!(queued.contains(&"new/deeper/inner.txt".to_string()));
+    assert!(queued.contains(&"new/within/k.txt".to_string()));
 }
 
 // With a descriptor per file, files written faster than they could be opened
