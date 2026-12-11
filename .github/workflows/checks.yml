@@ -1,0 +1,101 @@
+name: Checks
+
+on:
+  pull_request:
+  # Runs on main too, so pull requests start from main's build cache.
+  push:
+    branches: [main]
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check and build the frontend
+        run: pnpm build
+
+      - name: Run frontend tests
+        run: pnpm test
+
+  rust:
+    name: Rust (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runner: blacksmith-16vcpu-ubuntu-2404
+          - name: macOS
+            runner: blacksmith-12vcpu-macos-15
+          - name: Windows
+            runner: blacksmith-16vcpu-windows-2025
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          # One cache per system, written by main and read by pull requests.
+          shared-key: checks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev libxdo-dev pkg-config
+
+      # A desktop user has this key; the runner's user does not, and the
+      # autostart test adds its entry to it without creating it.
+      - name: Create the Windows startup apps registry key
+        if: runner.os == 'Windows'
+        run: reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /f
+
+      - name: Run Rust tests
+        # Every test file runs even after one fails, so one run shows every failure.
+        run: cargo test --locked --no-fail-fast --manifest-path src-tauri/Cargo.toml
+
+      - name: Lint Rust code
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

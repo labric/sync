@@ -51,6 +51,8 @@ cargo clippy --manifest-path src-tauri/Cargo.toml   # Lint Rust code
 ## CI/CD
 
 - Every new PR must bump the version (patch bump unless told otherwise) in all three places: `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`
+- Every PR runs `checks.yml`: the frontend build and tests, the Rust tests on Linux, macOS and Windows, and clippy with warnings as errors
+- `build.yml` packages a PR and checks pairing in the packaged app only when the PR changes something that shapes the package (see `.github/scripts/package-scope.sh`)
 - GitHub Actions on push to `main` builds for macOS (x86_64 + aarch64), Linux, Windows
 - Builds are code-signed (Apple notarization + DigiCert for Windows)
 - Auto-updates via Tauri updater plugin pulling from GitHub Releases

@@ -346,14 +346,19 @@ impl Harness {
     }
 
     fn queue_paths(&self, paths: Vec<String>) {
+        // Queued aside and moved over in one step, so the loop cannot take
+        // the first files as a batch of their own before the rest arrive.
+        let staged: UploadQueue = Arc::new(Mutex::new(VecDeque::new()));
         enqueue_scanned_files(
             paths,
             &self.dir.path().to_string_lossy(),
-            &self.queue,
+            &staged,
             &self.config,
             self.app.handle(),
             &|| false,
         );
+        let mut staged = staged.lock();
+        self.queue.lock().extend(staged.drain(..));
     }
 
     fn progress(&self) -> UploadProgress {
@@ -363,7 +368,10 @@ impl Harness {
     fn status(&self, name: &str) -> Option<FileUploadStatus> {
         let log = self.app.state::<UploadStatusLog>();
         let log = log.lock();
-        log.iter().find(|s| s.relative_path == name).cloned()
+        // On Windows the app reports a file in a subfolder as `run1\data.csv`
+        log.iter()
+            .find(|s| s.relative_path.replace('\\', "/") == name)
+            .cloned()
     }
 
     fn stored_token(&self) -> Option<Value> {
