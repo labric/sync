@@ -1060,8 +1060,12 @@ enum BatchFailure {
     FileRefused,
 }
 
+/// The server's 400 when the session user matches more than one account. It
+/// is about the session, not the files, and comes back for every file sent.
+const AMBIGUOUS_SESSION_USER_MESSAGE: &str = "Multiple users found";
+
 fn classify_batch_failure(failure: &HttpFailure, batch_size: usize) -> BatchFailure {
-    if !failure.is_refusal() {
+    if !failure.is_refusal() || failure.message.contains(AMBIGUOUS_SESSION_USER_MESSAGE) {
         BatchFailure::TryAgainLater
     } else if batch_size > 1 {
         BatchFailure::TrySmallerBatch(batch_size / 2)
@@ -1688,6 +1692,23 @@ mod tests {
                     "{status:?} {size}"
                 );
             }
+        }
+    }
+
+    // Narrowing this down would fail every queued file, one request each,
+    // for a problem with the session user.
+    #[test]
+    fn a_refusal_about_the_session_user_keeps_the_batch_whole() {
+        let refusal = HttpFailure {
+            status: Some(reqwest::StatusCode::BAD_REQUEST),
+            message: r#"Batch presigned request failed with status 400 Bad Request: {"detail": "Multiple users found for user_123"}"#.to_string(),
+        };
+        for size in [1, 1000] {
+            assert_eq!(
+                classify_batch_failure(&refusal, size),
+                BatchFailure::TryAgainLater,
+                "{size}"
+            );
         }
     }
 
