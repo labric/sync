@@ -7,7 +7,6 @@
 //! watch_supersede.rs: on Windows the test binary needs the Common Controls
 //! v6 manifest that build.rs injects via `rustc-link-arg-tests`.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -27,8 +26,8 @@ use labric_sync_lib::{
 
 /// Mock app with both backlogs managed, the way run() manages them
 fn mock_app() -> tauri::App<MockRuntime> {
-    let file_change_log: FileChangeLog = Arc::new(Mutex::new(VecDeque::new()));
-    let upload_status_log: UploadStatusLog = Arc::new(Mutex::new(Vec::new()));
+    let file_change_log = FileChangeLog::default();
+    let upload_status_log = UploadStatusLog::default();
     mock_builder()
         // start_watching_impl persists the watched folder via the store plugin
         .plugin(tauri_plugin_store::Builder::default().build())
@@ -159,7 +158,7 @@ fn start_watching_clears_backlog_from_previous_folder() {
     let watcher_state: WatcherState = Arc::new(Mutex::new(None));
     let watched_folder: WatchedFolderState = Arc::new(Mutex::new(None));
     let generation: WatchGeneration = Arc::new(AtomicU64::new(1));
-    let queue: UploadQueue = Arc::new(Mutex::new(VecDeque::new()));
+    let queue = UploadQueue::default();
     let config: UploadConfigState = Arc::new(Mutex::new(UploadConfig::default()));
 
     let outcome = start_watching_impl(
@@ -189,7 +188,7 @@ fn status_log_keeps_latest_status_per_path() {
     emit_file_upload_status("a.txt", "uploaded", None, app.handle());
 
     let log = app.state::<UploadStatusLog>();
-    let log = log.lock();
+    let log: Vec<_> = log.lock().iter().cloned().collect();
     assert_eq!(log.len(), 2);
     // Updating a path keeps its original position (mirrors the frontend Map)
     assert_eq!(log[0].relative_path, "a.txt");
@@ -207,7 +206,7 @@ fn status_log_is_capped_and_evicts_oldest() {
     }
 
     let log = app.state::<UploadStatusLog>();
-    let log = log.lock();
+    let log: Vec<_> = log.lock().iter().cloned().collect();
     assert_eq!(log.len(), MAX_UPLOAD_STATUS_LOG);
     assert_eq!(log[0].relative_path, "f5.txt");
     assert_eq!(

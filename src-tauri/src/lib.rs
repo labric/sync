@@ -2,7 +2,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use parking_lot::Mutex;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,6 +36,20 @@ fn show_main_window(window: &WebviewWindow) {
     let _ = window.set_focus();
 }
 
+mod keyed_queue;
+#[doc(hidden)]
+pub use keyed_queue::KeyedQueue;
+
+mod activity;
+use activity::{clear_file_changes, record_file_change};
+// Public so integration tests can read what is sent to the window; not a real API
+#[doc(hidden)]
+pub use activity::{
+    send_activity_now, FileChangeLog, UploadStatusLog, ACTIVITY_SEND_INTERVAL,
+    FILE_CHANGES_EVENT, FILE_UPLOAD_STATUSES_EVENT, MAX_FILE_CHANGE_LOG, MAX_UPLOAD_STATUS_LOG,
+    UPLOAD_PROGRESS_EVENT,
+};
+
 mod upload;
 use tauri_plugin_store::StoreExt;
 use upload::{
@@ -50,8 +64,7 @@ use upload::{
 pub use upload::{
     emit_file_upload_status, process_upload_queue, FileUploadStatus, SessionContext,
     SessionContextState, UploadConfig, UploadConfigState, UploadOptions, UploadProgress,
-    UploadProgressState, UploadQueue, UploadQueueGeneration, UploadStatusLog,
-    MAX_UPLOAD_STATUS_LOG, SETTINGS_STORE_FILENAME,
+    UploadProgressState, UploadQueue, UploadQueueGeneration, SETTINGS_STORE_FILENAME,
 };
 
 mod heartbeat;
@@ -110,33 +123,6 @@ pub type WatchGeneration = Arc<AtomicU64>;
 
 struct WatchGenerationState(WatchGeneration);
 
-// Recent file-change events, oldest first, one entry per path. Tauri drops
-// events emitted before the webview has registered listeners (e.g. the whole
-// initial scan of a watch resumed at startup), so the frontend replays this
-// backlog on mount via get_file_change_backlog.
-#[doc(hidden)]
-pub type FileChangeLog = Arc<Mutex<VecDeque<FileChangeEvent>>>;
-
-// Matches the frontend's file-change list cap
-#[doc(hidden)]
-pub const MAX_FILE_CHANGE_LOG: usize = 500;
-
-fn record_and_emit_file_change<R: tauri::Runtime>(
-    app_handle: &AppHandle<R>,
-    event: &FileChangeEvent,
-) {
-    if let Some(log) = app_handle.try_state::<FileChangeLog>() {
-        let mut log = log.lock();
-        // Keep only the latest event per path, mirroring the frontend list
-        log.retain(|e| e.path != event.path);
-        if log.len() >= MAX_FILE_CHANGE_LOG {
-            log.pop_front();
-        }
-        log.push_back(event.clone());
-    }
-    let _ = app_handle.emit("file_change", event);
-}
-
 const WATCHED_FOLDER_STORE_KEY: &str = "watched_folder";
 
 #[doc(hidden)]
@@ -156,20 +142,85 @@ async fn start_watching(
     watched_folder: tauri::State<'_, WatchedFolderState>,
     generation: tauri::State<'_, WatchGenerationState>,
 ) -> Result<String, String> {
-    let generation = &generation.inner().0;
-    let expected_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
-    match start_watching_impl(
+    match start_watching_off_the_async_runtime(
         folder_path.clone(),
-        &app_handle,
-        watcher_state.inner(),
-        upload_queue.inner(),
-        upload_config.inner(),
-        watched_folder.inner(),
-        generation,
-        expected_generation,
-    )? {
+        app_handle,
+        watcher_state.inner().clone(),
+        upload_queue.inner().clone(),
+        upload_config.inner().clone(),
+        watched_folder.inner().clone(),
+        generation.inner().0.clone(),
+    )
+    .await?
+    {
         WatchStartOutcome::Started => Ok(format!("Started watching: {folder_path}")),
         WatchStartOutcome::Superseded => Ok("Watch superseded by a newer request".to_string()),
+    }
+}
+
+/// Starts a watch on a thread that is allowed to block. Starting one walks
+/// the whole folder, which on a large folder takes long enough that doing it
+/// on the async runtime would hold up the uploads, the heartbeat and the other
+/// commands that share it.
+#[doc(hidden)]
+pub async fn start_watching_off_the_async_runtime<R: tauri::Runtime>(
+    folder_path: String,
+    app_handle: AppHandle<R>,
+    watcher_state: WatcherState,
+    upload_queue: UploadQueue,
+    upload_config: UploadConfigState,
+    watched_folder: WatchedFolderState,
+    generation: WatchGeneration,
+) -> Result<WatchStartOutcome, String> {
+    // Claimed now rather than on the blocking thread, so requests supersede
+    // each other in the order they were made
+    let expected_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn_blocking(move || {
+        start_watching_impl(
+            folder_path,
+            &app_handle,
+            &watcher_state,
+            &upload_queue,
+            &upload_config,
+            &watched_folder,
+            &generation,
+            expected_generation,
+        )
+    })
+    .await
+    .map_err(|e| format!("Failed to start watching: {e}"))?
+}
+
+/// What to call a change the watcher reported. The watcher's own word for it
+/// is not relied on beyond "something happened to this path": macOS reports
+/// several changes to one file as a single event carrying all of them (a file
+/// deleted and written again arrives as created, removed and modified at
+/// once), and a rename is reported as a change to both names. Whether the
+/// path is there now settles it.
+#[doc(hidden)]
+pub fn change_type(kind: &notify::EventKind, exists: bool) -> &'static str {
+    use notify::EventKind::{Create, Modify, Remove};
+    match kind {
+        Create(_) if exists => EVENT_TYPE_CREATED,
+        Modify(_) | Remove(_) if exists => EVENT_TYPE_MODIFIED,
+        Create(_) | Modify(_) | Remove(_) => EVENT_TYPE_DELETED,
+        _ => EVENT_TYPE_OTHER,
+    }
+}
+
+/// The path as it reads under the folder the user chose. macOS reports
+/// changes by their real location, which differs from the chosen folder when
+/// that is reached through a link (as `/tmp` and `/var` are); left alone, the
+/// same file would be listed once as scanned and again as changed.
+#[doc(hidden)]
+pub fn under_chosen_folder(path: PathBuf, chosen: &Path, real: Option<&Path>) -> PathBuf {
+    if path.starts_with(chosen) {
+        return path;
+    }
+    match real.and_then(|real| path.strip_prefix(real).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => chosen.to_path_buf(),
+        Some(rest) => chosen.join(rest),
+        None => path,
     }
 }
 
@@ -200,12 +251,12 @@ pub fn start_watching_impl<R: tauri::Runtime>(
 
     // Drop backlog entries from any previously watched folder, matching the
     // frontend clearing its list when the watched folder changes
-    if let Some(log) = app_handle.try_state::<FileChangeLog>() {
-        log.lock().clear();
-    }
+    clear_file_changes(app_handle);
 
     let app_handle_clone = app_handle.clone();
     let folder_path_clone = folder_path.clone();
+    let chosen_folder = PathBuf::from(&folder_path);
+    let real_folder = fs::canonicalize(&chosen_folder).ok();
 
     // Channel to move work off the watcher callback thread so it never blocks
     let (watcher_tx, mut watcher_rx) =
@@ -222,28 +273,29 @@ pub fn start_watching_impl<R: tauri::Runtime>(
             }
         };
 
-        let event_type = match event.kind {
-            notify::EventKind::Create(_) => EVENT_TYPE_CREATED,
-            notify::EventKind::Modify(_) => EVENT_TYPE_MODIFIED,
-            notify::EventKind::Remove(_) => EVENT_TYPE_DELETED,
-            _ => EVENT_TYPE_OTHER,
-        };
-
         for path in event.paths {
-            let file_change = FileChangeEvent {
-                path: path.to_string_lossy().to_string(),
-                event_type: event_type.to_string(),
-                timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_secs()),
-            };
+            let path = under_chosen_folder(path, &chosen_folder, real_folder.as_deref());
+            let exists = !matches!(
+                path.symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            let event_type = change_type(&event.kind, exists);
+            let file_path = path.to_string_lossy().to_string();
 
-            // Send to frontend immediately — never blocked by queue locks
-            record_and_emit_file_change(&app_handle_clone, &file_change);
+            // Noted for the frontend straight away — never blocked by queue locks
+            record_file_change(
+                &app_handle_clone,
+                FileChangeEvent {
+                    path: file_path.clone(),
+                    event_type: event_type.to_string(),
+                    timestamp: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_secs()),
+                },
+            );
 
             // Queue for upload via channel (non-blocking send)
             if event_type == EVENT_TYPE_CREATED || event_type == EVENT_TYPE_MODIFIED {
-                let file_path = path.to_string_lossy().to_string();
                 let _ = watcher_tx.send((file_path, folder_path_clone.clone()));
             }
         }
@@ -297,8 +349,12 @@ pub fn start_watching_impl<R: tauri::Runtime>(
         let config = upload_config.clone();
         let app = app_handle.clone();
         let generation = generation.clone();
-        tauri::async_runtime::spawn(async move {
-            while let Some((file_path, base_path)) = watcher_rx.recv().await {
+        // On a thread that may block: queueing a file reads its details from
+        // disk, and a burst of changes would otherwise do that on the async
+        // runtime. The thread ends when the watcher, and with it the sending
+        // side of the channel, is dropped.
+        tauri::async_runtime::spawn_blocking(move || {
+            while let Some((file_path, base_path)) = watcher_rx.blocking_recv() {
                 // Channel events may still be in flight when a stop or a newer
                 // start drops this watcher. Once this watch is no longer the
                 // newest request, drop them instead of queueing uploads for a
@@ -380,7 +436,7 @@ pub fn scan_folder_contents<R: tauri::Runtime>(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_secs()),
             };
-            record_and_emit_file_change(app_handle, &file_change);
+            record_file_change(app_handle, file_change);
 
             if path.is_dir() {
                 let relative_path = upload::get_relative_path(&path.to_string_lossy(), folder_path);
@@ -456,9 +512,7 @@ async fn stop_watching(
     let _ = app_handle.emit(WATCHED_FOLDER_CHANGED_EVENT, None::<String>);
 
     // Match the frontend, which clears its file list on stop
-    if let Some(log) = app_handle.try_state::<FileChangeLog>() {
-        log.lock().clear();
-    }
+    clear_file_changes(&app_handle);
 
     // The user explicitly stopped watching, so don't resume on next launch
     if let Ok(store) = app_handle.store(SETTINGS_STORE_FILENAME) {
@@ -671,9 +725,9 @@ pub fn app_builder() -> tauri::Builder<tauri::Wry> {
     let watcher_state: WatcherState = Arc::new(Mutex::new(None));
     let watched_folder_state: WatchedFolderState = Arc::new(Mutex::new(None));
     let watch_generation: WatchGeneration = Arc::new(AtomicU64::new(0));
-    let file_change_log: FileChangeLog = Arc::new(Mutex::new(VecDeque::new()));
-    let upload_status_log: UploadStatusLog = Arc::new(Mutex::new(Vec::new()));
-    let upload_queue: UploadQueue = Arc::new(Mutex::new(VecDeque::new()));
+    let file_change_log = FileChangeLog::default();
+    let upload_status_log = UploadStatusLog::default();
+    let upload_queue = UploadQueue::default();
     let upload_queue_generation = UploadQueueGeneration::default();
     let upload_config: UploadConfigState = Arc::new(Mutex::new(UploadConfig::default()));
     let upload_progress: UploadProgressState = Arc::new(Mutex::new(UploadProgress {

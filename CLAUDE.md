@@ -36,10 +36,11 @@ cargo clippy --manifest-path src-tauri/Cargo.toml   # Lint Rust code
 
 ## Key Patterns
 
-- File watcher uses the `notify` crate (native OS events, not polling)
+- File watcher uses the `notify` crate (native OS events, not polling; FSEvents on macOS -- not the `macos_kqueue` feature, which opens every watched file)
 - Uploads are batched (max 1000/batch) with presigned URLs from `/api/sync/upload-urls`
 - CRC32C hashes (base64, big-endian) are used for file deduplication
-- Frontend listens to Rust events: `file_change`, `upload_progress`, `upload_success`, `upload_failed`, `file_upload_status`, `heartbeat_status`
+- Frontend listens to Rust events: `file_changes`, `file_upload_statuses`, `upload_progress`, `upload_failed`, `heartbeat_status`
+- File activity is batched, not sent per file: `file_changes` and `file_upload_statuses` carry lists, sent about every 100ms along with the latest `upload_progress` (`src-tauri/src/activity.rs`)
 - Protected routes live under `src/routes/_protected/`
 
 ## Environment

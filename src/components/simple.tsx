@@ -47,6 +47,13 @@ import { AppInfoButton } from "./app-info-button";
 import { usePendingUpdate } from "@/hooks/useAppUpdater";
 import { getRecentDirs, pushRecent } from "@/lib/store";
 import { deviceStatusDisplay, syncProgressDisplay } from "@/lib/device-status";
+import {
+  UploadStatuses,
+  withFileChangeBacklog,
+  withFileChanges,
+  withUploadStatusBacklog,
+  withUploadStatuses,
+} from "@/lib/file-activity";
 
 const statusConfig = {
   pending: {
@@ -165,27 +172,17 @@ export default function Simple() {
   // The backend's watched folder, unlike selectedFolder, which is set before
   // start_watching finishes or even if it fails
   const [isWatching, setIsWatching] = useState(false);
-  const [uploadStatuses, setUploadStatuses] = useState<
-    Map<string, FileUploadStatus["status"]>
-  >(new Map());
+  const [uploadStatuses, setUploadStatuses] = useState<UploadStatuses>(
+    new Map()
+  );
   const [showScrollToTop, setShowScrollToTop] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const logsRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    // Listen for file change events from Tauri
-    const unlistenFileChange = listen("file_change", (event) => {
-      console.log("file_change", event);
-      const fileChange = event.payload as FileChangeEvent;
-      setFileChanges((prev) => {
-        // Remove any existing entries for this file path
-        const filteredPrev = prev.filter(
-          (change) => change.path !== fileChange.path
-        );
-        // Add the new change at the beginning (most recent)
-        const updated = [fileChange, ...filteredPrev];
-        // Keep only latest 500 changes
-        return updated.slice(0, 500);
-      });
+    // File changes arrive gathered into one event every moment or so, not
+    // one event per file: a large folder reports them by the thousand
+    const unlistenFileChange = listen<FileChangeEvent[]>("file_changes", (event) => {
+      setFileChanges((prev) => withFileChanges(prev, event.payload));
     });
 
     // Listen for heartbeat status events from Rust backend
@@ -214,21 +211,13 @@ export default function Simple() {
       })
       .catch((err) => console.error("Failed to get watched folder:", err));
 
-    // Listen for file upload status events
-    const unlistenUploadStatus = listen("file_upload_status", (event) => {
-      console.log("file_upload_status", event);
-      const uploadStatus = event.payload as FileUploadStatus;
-      setUploadStatuses((prev) => {
-        const next = new Map(prev);
-        next.set(uploadStatus.relative_path, uploadStatus.status);
-        // Cap at 1000 entries to prevent unbounded memory growth
-        if (next.size > 1000) {
-          const firstKey = next.keys().next().value;
-          if (firstKey !== undefined) next.delete(firstKey);
-        }
-        return next;
-      });
-    });
+    // Upload statuses arrive gathered the same way
+    const unlistenUploadStatus = listen<FileUploadStatus[]>(
+      "file_upload_statuses",
+      (event) => {
+        setUploadStatuses((prev) => withUploadStatuses(prev, event.payload));
+      }
+    );
 
     // Events emitted before this component mounted (e.g. the initial scan of
     // a watch resumed at startup) were dropped, so backfill from the backend's
@@ -240,35 +229,14 @@ export default function Simple() {
       .then(() => {
         invoke<FileChangeEvent[]>("get_file_change_backlog")
           .then((backlog) => {
-            if (backlog.length === 0) return;
-            setFileChanges((prev) => {
-              const seen = new Set(prev.map((change) => change.path));
-              const merged = [
-                ...prev,
-                ...backlog.filter((change) => !seen.has(change.path)),
-              ];
-              return merged.slice(0, 500);
-            });
+            setFileChanges((prev) => withFileChangeBacklog(prev, backlog));
           })
           .catch((err) =>
             console.error("Failed to load file change backlog:", err)
           );
         invoke<FileUploadStatus[]>("get_upload_status_backlog")
           .then((backlog) => {
-            if (backlog.length === 0) return;
-            setUploadStatuses((prev) => {
-              const next = new Map<string, FileUploadStatus["status"]>();
-              for (const status of backlog) {
-                next.set(status.relative_path, status.status);
-              }
-              for (const [path, status] of prev) next.set(path, status);
-              while (next.size > 1000) {
-                const firstKey = next.keys().next().value;
-                if (firstKey === undefined) break;
-                next.delete(firstKey);
-              }
-              return next;
-            });
+            setUploadStatuses((prev) => withUploadStatusBacklog(prev, backlog));
           })
           .catch((err) =>
             console.error("Failed to load upload status backlog:", err)

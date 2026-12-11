@@ -1,0 +1,364 @@
+//! What the watcher makes of real changes on disk, with the operating
+//! system's own watcher underneath (FSEvents on macOS, inotify on Linux,
+//! ReadDirectoryChangesW on Windows): which files end up queued for upload,
+//! and what the window is told happened to them.
+//!
+//! Lives in an integration test target for the same reason as
+//! watch_supersede.rs: on Windows the test binary needs the Common Controls
+//! v6 manifest that build.rs injects via `rustc-link-arg-tests`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+use tauri::Manager;
+use uuid::Uuid;
+
+use labric_sync_lib::{
+    change_type, start_watching_impl, under_chosen_folder, FileChangeLog, UploadConfig, UploadConfigState, UploadQueue,
+    UploadStatusLog, WatchGeneration, WatchStartOutcome, WatcherState,
+};
+
+const PATIENCE: Duration = Duration::from_secs(15);
+
+/// Temp directory that cleans up on drop, without adding a tempfile dep
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("labric-sync-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A folder being watched the way the app watches it.
+struct Watched {
+    app: tauri::App<MockRuntime>,
+    /// The folder as the user chose it
+    folder: PathBuf,
+    queue: UploadQueue,
+    // Held to the end of the test: dropping it stops the watcher
+    _watcher: WatcherState,
+}
+
+impl Watched {
+    fn start(folder: &Path) -> Self {
+        let app = mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .manage(FileChangeLog::default())
+            .manage(UploadStatusLog::default())
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let queue = UploadQueue::default();
+        let config: UploadConfigState = Arc::new(Mutex::new(UploadConfig::default()));
+        let watcher: WatcherState = Arc::new(Mutex::new(None));
+        let generation: WatchGeneration = Arc::new(AtomicU64::new(1));
+        let outcome = start_watching_impl(
+            folder.to_string_lossy().to_string(),
+            app.handle(),
+            &watcher,
+            &queue,
+            &config,
+            &Arc::new(Mutex::new(None)),
+            &generation,
+            1,
+        )
+        .expect("start failed");
+        assert!(matches!(outcome, WatchStartOutcome::Started));
+
+        let watched = Self {
+            app,
+            folder: folder.to_path_buf(),
+            queue,
+            _watcher: watcher,
+        };
+        // Let reports of the fixture's own creation, which the operating
+        // system may still deliver, arrive before the test starts looking
+        std::thread::sleep(Duration::from_millis(300));
+        watched.forget();
+        watched
+    }
+
+    /// Empties the queue and the change log, so what follows is judged on
+    /// its own.
+    fn forget(&self) {
+        self.queue.lock().clear();
+        self.app.state::<FileChangeLog>().lock().clear();
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.folder.join(relative)
+    }
+
+    fn queued(&self) -> Vec<String> {
+        self.queue.lock().iter().map(|item| item.relative_path.clone()).collect()
+    }
+
+    fn is_queued(&self, relative: &str) -> bool {
+        let path = self.path(relative).to_string_lossy().to_string();
+        self.queue.lock().contains(&path)
+    }
+
+    /// What the window was last told happened to this path, if anything.
+    fn change(&self, relative: &str) -> Option<String> {
+        let path = self.path(relative).to_string_lossy().to_string();
+        let log = self.app.state::<FileChangeLog>();
+        let log = log.lock();
+        log.get(&path).map(|change| change.event_type.clone())
+    }
+
+    fn changes(&self) -> Vec<(String, String)> {
+        let log = self.app.state::<FileChangeLog>();
+        let log = log.lock();
+        log.iter().map(|c| (c.path.clone(), c.event_type.clone())).collect()
+    }
+
+    fn wait_until(&self, what: &str, met: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !met(self) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting until {what}\nqueued: {:?}\nchanges: {:?}",
+                self.queued(),
+                self.changes()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_queued(&self, relative: &str) {
+        self.wait_until(&format!("{relative} is queued"), |w| w.is_queued(relative));
+    }
+
+    fn wait_change(&self, relative: &str, event_type: &str) {
+        self.wait_until(&format!("{relative} is reported as {event_type}"), |w| {
+            w.change(relative).as_deref() == Some(event_type)
+        });
+    }
+}
+
+fn watched_folder() -> (TempDir, Watched) {
+    let dir = TempDir::new();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub").join("existing.txt"), "x").unwrap();
+    let watched = Watched::start(dir.path());
+    (dir, watched)
+}
+
+#[test]
+fn a_new_file_is_queued() {
+    let (_dir, watched) = watched_folder();
+
+    fs::write(watched.path("new.txt"), "x").unwrap();
+
+    watched.wait_queued("new.txt");
+    assert!(matches!(watched.change("new.txt").as_deref(), Some("created" | "modified")));
+}
+
+#[test]
+fn a_changed_file_is_queued() {
+    let (_dir, watched) = watched_folder();
+
+    fs::write(watched.path("sub/existing.txt"), "changed").unwrap();
+
+    watched.wait_queued("sub/existing.txt");
+    assert!(matches!(
+        watched.change("sub/existing.txt").as_deref(),
+        Some("created" | "modified")
+    ));
+}
+
+// The watcher that kept a descriptor per file only began watching a new
+// folder some time after it appeared, and missed files written straight away.
+// macOS only: the Linux watcher also adds new folders one at a time.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_written_straight_into_a_new_folder_is_queued() {
+    let (_dir, watched) = watched_folder();
+
+    fs::create_dir_all(watched.path("fresh/deeper")).unwrap();
+    fs::write(watched.path("fresh/deeper/inner.txt"), "x").unwrap();
+
+    watched.wait_queued("fresh/deeper/inner.txt");
+}
+
+#[test]
+fn a_deleted_file_is_reported_as_deleted_and_not_queued() {
+    let (_dir, watched) = watched_folder();
+
+    fs::remove_file(watched.path("sub/existing.txt")).unwrap();
+
+    watched.wait_change("sub/existing.txt", "deleted");
+    assert!(!watched.is_queued("sub/existing.txt"));
+}
+
+// macOS reports a file created and deleted in quick succession as one event
+// saying both; going by the word "created" would list a file that is gone.
+#[test]
+fn a_file_created_and_deleted_at_once_ends_up_reported_as_deleted() {
+    let (_dir, watched) = watched_folder();
+
+    fs::write(watched.path("brief.txt"), "x").unwrap();
+    fs::remove_file(watched.path("brief.txt")).unwrap();
+
+    watched.wait_change("brief.txt", "deleted");
+    // Whatever else was reported about it has arrived by now
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(watched.change("brief.txt").as_deref(), Some("deleted"));
+}
+
+// ...and a file deleted and written again as one event saying created,
+// removed and modified; going by the word "removed" would list a file that is
+// there as deleted, and not upload its new content.
+#[test]
+fn a_file_deleted_and_written_again_is_queued_and_not_reported_as_deleted() {
+    let (_dir, watched) = watched_folder();
+
+    fs::remove_file(watched.path("sub/existing.txt")).unwrap();
+    fs::write(watched.path("sub/existing.txt"), "again").unwrap();
+
+    watched.wait_queued("sub/existing.txt");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(matches!(
+        watched.change("sub/existing.txt").as_deref(),
+        Some("created" | "modified")
+    ));
+}
+
+#[test]
+fn a_renamed_file_is_queued_under_its_new_name_and_its_old_name_reported_deleted() {
+    let (_dir, watched) = watched_folder();
+
+    fs::rename(watched.path("sub/existing.txt"), watched.path("sub/renamed.txt")).unwrap();
+
+    watched.wait_queued("sub/renamed.txt");
+    watched.wait_change("sub/existing.txt", "deleted");
+    assert!(!watched.is_queued("sub/existing.txt"));
+}
+
+#[test]
+fn a_file_moved_in_from_outside_is_queued() {
+    let (_dir, watched) = watched_folder();
+    let outside = TempDir::new();
+    fs::write(outside.path().join("single.txt"), "x").unwrap();
+
+    fs::rename(outside.path().join("single.txt"), watched.path("single.txt")).unwrap();
+
+    watched.wait_queued("single.txt");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_created_in_a_folder_moved_in_from_outside_is_queued() {
+    let (_dir, watched) = watched_folder();
+    let outside = TempDir::new();
+    fs::create_dir(outside.path().join("moved")).unwrap();
+    fs::rename(outside.path().join("moved"), watched.path("moved")).unwrap();
+
+    fs::write(watched.path("moved/after.txt"), "x").unwrap();
+
+    watched.wait_queued("moved/after.txt");
+}
+
+// With a descriptor per file, files written faster than they could be opened
+// were missed.
+#[cfg(target_os = "macos")]
+#[test]
+fn every_file_of_a_burst_is_queued() {
+    let (_dir, watched) = watched_folder();
+
+    fs::create_dir(watched.path("burst")).unwrap();
+    for i in 0..2000 {
+        fs::write(watched.path(&format!("burst/f{i:04}.txt")), "x").unwrap();
+    }
+
+    watched.wait_until("all 2000 files are queued", |w| {
+        w.queue.lock().iter().filter(|item| item.relative_path.contains("f")).count() >= 2000
+    });
+    for i in [0, 1, 999, 1998, 1999] {
+        assert!(watched.is_queued(&format!("burst/f{i:04}.txt")));
+    }
+}
+
+// macOS reports changes by their real location. A folder chosen through a
+// link (as anything under /tmp or /var is) must still list each file once,
+// under the folder as chosen, with a path relative to it.
+#[cfg(unix)]
+#[test]
+fn a_change_in_a_folder_chosen_through_a_link_is_reported_under_the_chosen_folder() {
+    let real = TempDir::new();
+    let links = TempDir::new();
+    let chosen = links.path().join("chosen");
+    std::os::unix::fs::symlink(real.path(), &chosen).unwrap();
+    fs::write(real.path().join("existing.txt"), "x").unwrap();
+    let watched = Watched::start(&chosen);
+
+    fs::write(real.path().join("new.txt"), "x").unwrap();
+
+    watched.wait_queued("new.txt");
+    assert_eq!(watched.queued(), ["new.txt"]);
+    let chosen = chosen.to_string_lossy().to_string();
+    for (path, _) in watched.changes() {
+        assert!(path.starts_with(&chosen), "{path} is not under {chosen}");
+    }
+}
+
+#[test]
+fn a_change_is_named_by_whether_the_path_is_still_there() {
+    use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode};
+    use notify::EventKind::{Access, Any, Create, Modify, Other, Remove};
+
+    let created = Create(CreateKind::File);
+    let written = Modify(ModifyKind::Data(DataChange::Content));
+    let renamed = Modify(ModifyKind::Name(RenameMode::Any));
+    let removed = Remove(RemoveKind::File);
+
+    assert_eq!(change_type(&created, true), "created");
+    assert_eq!(change_type(&written, true), "modified");
+    assert_eq!(change_type(&renamed, true), "modified");
+    // Reported removed, yet there: it was written again since
+    assert_eq!(change_type(&removed, true), "modified");
+    // Reported created, written or renamed, yet gone
+    for kind in [&created, &written, &renamed, &removed] {
+        assert_eq!(change_type(kind, false), "deleted");
+    }
+    for kind in [Any, Other, Access(notify::event::AccessKind::Any)] {
+        assert_eq!(change_type(&kind, true), "other");
+        assert_eq!(change_type(&kind, false), "other");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_reported_by_its_real_location_is_read_under_the_chosen_folder() {
+    let chosen = Path::new("/tmp/data");
+    let real = Path::new("/private/tmp/data");
+    let under = |path: &str, real: Option<&Path>| {
+        under_chosen_folder(PathBuf::from(path), chosen, real).to_string_lossy().to_string()
+    };
+
+    assert_eq!(under("/private/tmp/data/run1/a.csv", Some(real)), "/tmp/data/run1/a.csv");
+    assert_eq!(under("/private/tmp/data", Some(real)), "/tmp/data");
+    // Already under the chosen folder
+    assert_eq!(under("/tmp/data/run1/a.csv", Some(real)), "/tmp/data/run1/a.csv");
+    // A folder whose name merely starts the same way is not inside it
+    assert_eq!(under("/private/tmp/data-old/a.csv", Some(real)), "/private/tmp/data-old/a.csv");
+    // Somewhere else entirely, or no real location known
+    assert_eq!(under("/elsewhere/a.csv", Some(real)), "/elsewhere/a.csv");
+    assert_eq!(under("/private/tmp/data/a.csv", None), "/private/tmp/data/a.csv");
+}

@@ -44,14 +44,8 @@ export function useUploadManager() {
         setProgress(progressData);
         setQueueSize(progressData.total_queued);
       }),
-      listen('upload_success', (event) => {
-        console.log('File uploaded successfully:', event.payload);
-      }),
       listen('upload_failed', (event) => {
         console.error('File upload failed:', event.payload);
-      }),
-      listen('file_uploaded', (event) => {
-        console.log('File upload completed:', event.payload);
       }),
     ];
 

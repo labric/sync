@@ -5,7 +5,6 @@
 //! The stand-in answers the three requests the loop makes: `upload-urls`,
 //! the PUT to the URL it returned, and `confirm-upload`.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -297,7 +296,7 @@ impl Harness {
             }
         }
 
-        let queue: UploadQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let queue = UploadQueue::default();
         let config: UploadConfigState = Arc::new(Mutex::new(UploadConfig {
             server_url: server.url.clone(),
             upload_delay_ms: 0,
