@@ -32,6 +32,9 @@ jobs:
 
       - name: Compare the pull request with its base
         id: scope
+        # Named so a failure of the script fails the step: the default shell
+        # would let `tee` hide it and packaging would be skipped.
+        shell: bash
         run: .github/scripts/package-scope.sh HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
 
   publish:
