@@ -4,6 +4,9 @@ inputs:
   target:
     description: Extra Rust target for a cross-compiled desktop package
     required: false
+  cache-key:
+    description: Name of the package being built, so each one keeps its own Rust cache
+    required: true
 runs:
   using: composite
   steps:
@@ -29,6 +32,9 @@ runs:
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: src-tauri
+        # Main writes the cache and pull requests read it.
+        shared-key: package-${{ inputs.cache-key }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Linux dependencies
       if: runner.os == 'Linux'

@@ -261,7 +261,7 @@ export default function SessionContextSheet({ children }: SessionContextSheetPro
 
         {/* Active session banner */}
         {isActive && timeRemaining != null && (
-          <div className="flex items-center gap-2 px-4 py-2.5 bg-accent text-accent-foreground">
+          <div className="flex items-center gap-2 px-4 py-2.5 bg-brand/10 text-brand">
             <Clock className="w-4 h-4 flex-shrink-0" />
             <span className="text-sm">
               Session active for next {formatTimeRemaining(timeRemaining)}

@@ -345,14 +345,22 @@ impl Harness {
     }
 
     fn queue_paths(&self, paths: Vec<String>) {
+        // Queued aside and moved over in one step, so the loop cannot take
+        // the first files as a batch of their own before the rest arrive.
+        let staged = UploadQueue::default();
         enqueue_scanned_files(
             paths,
             &self.dir.path().to_string_lossy(),
-            &self.queue,
+            &staged,
             &self.config,
             self.app.handle(),
             &|| false,
         );
+        let mut staged = staged.lock();
+        let mut queue = self.queue.lock();
+        while let Some(item) = staged.pop_front() {
+            queue.push_back(item);
+        }
     }
 
     fn progress(&self) -> UploadProgress {
@@ -364,7 +372,9 @@ impl Harness {
     fn status(&self, name: &str) -> Option<FileUploadStatus> {
         let log = self.app.state::<UploadStatusLog>();
         let log = log.lock();
-        log.iter().find(|s| s.relative_path.replace('\\', "/") == name).cloned()
+        log.iter()
+            .find(|s| s.relative_path.replace('\\', "/") == name)
+            .cloned()
     }
 
     fn stored_token(&self) -> Option<Value> {
