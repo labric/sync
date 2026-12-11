@@ -79,7 +79,7 @@ export function AppInfoButton({ align = "center", iconClassName, update }: Props
       >
         <PopoverTrigger asChild onClick={openOnClick}>
           {update ? (
-            <button className="flex items-center gap-1.5 px-2 py-0.5 rounded-sm text-xs bg-accent-foreground/10 text-accent-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
+            <button className="flex items-center gap-1.5 px-2 py-0.5 rounded-sm text-xs bg-brand/10 text-brand outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
               <CircleArrowDown className="size-3" />
               <span>Update ready</span>
             </button>
