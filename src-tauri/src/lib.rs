@@ -2,8 +2,9 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -252,7 +253,7 @@ const WALKED_FOLDER_MEMORY: Duration = Duration::from_secs(60);
 #[doc(hidden)]
 #[derive(Default)]
 pub struct WalkedFolders {
-    folders: HashMap<PathBuf, (FolderIdentity, Instant)>,
+    folders: BTreeMap<PathBuf, (FolderIdentity, Instant)>,
     /// When the folders walked too long ago were last dropped. Done now and
     /// then, not on every appearance: copying in a tree of many folders would
     /// otherwise go through all of them once for each.
@@ -306,7 +307,15 @@ impl WalkedFolders {
     /// Forget `path` and everything inside it: it has been reported gone.
     pub fn forget(&mut self, path: &str) {
         let gone = Path::new(path);
-        self.folders.retain(|walked, _| !walked.starts_with(gone));
+        let inside: Vec<PathBuf> = self
+            .folders
+            .range::<Path, _>((Bound::Included(gone), Bound::Unbounded))
+            .take_while(|(walked, _)| walked.starts_with(gone))
+            .map(|(walked, _)| walked.clone())
+            .collect();
+        for walked in inside {
+            self.folders.remove(&walked);
+        }
     }
 }
 

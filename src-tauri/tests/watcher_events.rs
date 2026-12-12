@@ -378,7 +378,17 @@ fn a_folder_that_appeared_is_walked_once_until_it_goes_or_is_replaced() {
     walked.forget(&dir.path().join("new-er").to_string_lossy());
     assert!(!walked.should_walk(&path));
 
-    // Another folder under the same name
+    let inside = folder.join("inside").to_string_lossy().to_string();
+    let named_alike = dir.path().join("new-er").to_string_lossy().to_string();
+    fs::create_dir(&inside).unwrap();
+    fs::create_dir(&named_alike).unwrap();
+    assert!(walked.should_walk(&inside));
+    assert!(walked.should_walk(&named_alike));
+    walked.forget(&path);
+    assert!(walked.should_walk(&inside));
+    assert!(!walked.should_walk(&named_alike));
+    assert!(walked.should_walk(&path));
+
     fs::create_dir(dir.path().join("other")).unwrap();
     fs::rename(&folder, dir.path().join("aside")).unwrap();
     fs::rename(dir.path().join("other"), &folder).unwrap();
