@@ -2,11 +2,13 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use sysinfo::{CpuRefreshKind, System};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -224,6 +226,114 @@ pub fn under_chosen_folder(path: PathBuf, chosen: &Path, real: Option<&Path>) ->
     }
 }
 
+/// What the watcher callback hands to the thread that queues uploads.
+enum Reported {
+    /// The path is there. `appeared` says it was created, or renamed or moved
+    /// to this name, which for a folder means the files inside it are new to
+    /// the watched folder too.
+    Changed { path: String, appeared: bool },
+    /// The path is gone.
+    Gone { path: String },
+}
+
+/// How long a folder that was walked is remembered, to not walk it again.
+/// macOS has been seen to go on calling a folder created for several seconds.
+const WALKED_FOLDER_MEMORY: Duration = Duration::from_secs(60);
+
+/// The folders whose contents were queued a moment ago because they appeared.
+///
+/// macOS goes on describing a folder as created or renamed for a few seconds
+/// afterwards, so a change to its permissions or times in that while arrives
+/// looking like a second appearance. Walking a very large folder again for
+/// each of those is the cost this avoids.
+///
+/// A folder is only skipped while it is the same folder (not another one that
+/// took its name) and has not been reported gone in between, so one that is
+/// moved out, added to, and moved back is walked again.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct WalkedFolders {
+    folders: BTreeMap<PathBuf, (FolderIdentity, Instant)>,
+    /// When the folders walked too long ago were last dropped. Done now and
+    /// then, not on every appearance: copying in a tree of many folders would
+    /// otherwise go through all of them once for each.
+    swept: Option<Instant>,
+}
+
+/// What tells one folder from another that has the same path. Where the
+/// platform gives nothing to go by, no folder is ever taken for one already
+/// walked, and every appearance is walked.
+#[cfg(unix)]
+type FolderIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FolderIdentity = ();
+
+#[cfg(unix)]
+fn folder_identity(path: &Path) -> Option<FolderIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let details = fs::metadata(path).ok()?;
+    Some((details.dev(), details.ino()))
+}
+
+#[cfg(not(unix))]
+fn folder_identity(_path: &Path) -> Option<FolderIdentity> {
+    None
+}
+
+impl WalkedFolders {
+    /// Whether to walk the folder that has appeared at `path`; if so, it is
+    /// remembered as walked from now. Only to be asked about folders, so that
+    /// the files of a large copy are not all remembered too.
+    pub fn should_walk(&mut self, path: &str) -> bool {
+        let now = Instant::now();
+        let remembered = |walked: Instant| now.duration_since(walked) < WALKED_FOLDER_MEMORY;
+        if self.swept.is_none_or(|swept| !remembered(swept)) {
+            self.folders.retain(|_, (_, walked)| remembered(*walked));
+            self.swept = Some(now);
+        }
+        let path = PathBuf::from(path);
+        let Some(identity) = folder_identity(&path) else {
+            return true;
+        };
+        match self.folders.get(&path) {
+            Some((walked, at)) if *walked == identity && remembered(*at) => false,
+            _ => {
+                self.folders.insert(path, (identity, now));
+                true
+            }
+        }
+    }
+
+    /// Forget `path` and everything inside it: it has been reported gone.
+    pub fn forget(&mut self, path: &str) {
+        let gone = Path::new(path);
+        let inside: Vec<PathBuf> = self
+            .folders
+            .range::<Path, _>((Bound::Included(gone), Bound::Unbounded))
+            .take_while(|(walked, _)| walked.starts_with(gone))
+            .map(|(walked, _)| walked.clone())
+            .collect();
+        for walked in inside {
+            self.folders.remove(&walked);
+        }
+    }
+}
+
+/// Whether the watcher is saying a path came to be under this name: it was
+/// created, or renamed or moved to here. The other changes it reports (to a
+/// path's content or its details, or that this is the name it was renamed
+/// from) leave what is inside a folder where it was.
+#[doc(hidden)]
+pub fn is_create_or_rename(kind: &notify::EventKind) -> bool {
+    use notify::event::{ModifyKind, RenameMode};
+    use notify::EventKind::{Create, Modify};
+    match kind {
+        Create(_) => true,
+        Modify(ModifyKind::Name(mode)) => *mode != RenameMode::From,
+        _ => false,
+    }
+}
+
 // Public (doc-hidden) so integration tests can exercise the supersede logic
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
@@ -260,7 +370,7 @@ pub fn start_watching_impl<R: tauri::Runtime>(
 
     // Channel to move work off the watcher callback thread so it never blocks
     let (watcher_tx, mut watcher_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        tokio::sync::mpsc::unbounded_channel::<Reported>();
 
     // Create file watcher — callback only emits the event and sends to the channel,
     // never blocks on queue/config locks
@@ -287,6 +397,7 @@ pub fn start_watching_impl<R: tauri::Runtime>(
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound
             );
             let event_type = change_type(&event.kind, exists);
+            let appeared = exists && is_create_or_rename(&event.kind);
             let file_path = path.to_string_lossy().to_string();
 
             // Noted for the frontend straight away — never blocked by queue locks
@@ -303,7 +414,12 @@ pub fn start_watching_impl<R: tauri::Runtime>(
 
             // Queue for upload via channel (non-blocking send)
             if event_type == EVENT_TYPE_CREATED || event_type == EVENT_TYPE_MODIFIED {
-                let _ = watcher_tx.send((file_path, folder_path_clone.clone()));
+                let _ = watcher_tx.send(Reported::Changed {
+                    path: file_path,
+                    appeared,
+                });
+            } else if event_type == EVENT_TYPE_DELETED {
+                let _ = watcher_tx.send(Reported::Gone { path: file_path });
             }
         }
     })
@@ -361,15 +477,37 @@ pub fn start_watching_impl<R: tauri::Runtime>(
         // runtime. The thread ends when the watcher, and with it the sending
         // side of the channel, is dropped.
         tauri::async_runtime::spawn_blocking(move || {
-            while let Some((file_path, base_path)) = watcher_rx.blocking_recv() {
+            let is_superseded = || generation.load(Ordering::SeqCst) != expected_generation;
+            let mut walked = WalkedFolders::default();
+            while let Some(reported) = watcher_rx.blocking_recv() {
                 // Channel events may still be in flight when a stop or a newer
                 // start drops this watcher. Once this watch is no longer the
                 // newest request, drop them instead of queueing uploads for a
                 // folder the user left.
-                if generation.load(Ordering::SeqCst) != expected_generation {
+                if is_superseded() {
                     break;
                 }
-                add_to_upload_queue_sync(file_path, base_path, &queue, &config, &app);
+                let (file_path, appeared) = match reported {
+                    Reported::Changed { path, appeared } => (path, appeared),
+                    Reported::Gone { path } => {
+                        walked.forget(&path);
+                        continue;
+                    }
+                };
+                // Only for a folder that has just appeared under this name: a
+                // later change to the folder itself (its permissions, say)
+                // must not walk what may be a very large folder again.
+                if appeared && Path::new(&file_path).is_dir() && walked.should_walk(&file_path) {
+                    queue_files_in_new_folder(
+                        &file_path,
+                        &folder_path_clone,
+                        &queue,
+                        &config,
+                        &app,
+                        &is_superseded,
+                    );
+                }
+                add_to_upload_queue_sync(file_path, folder_path_clone.clone(), &queue, &config, &app);
             }
         });
     }
@@ -404,15 +542,45 @@ pub fn scan_folder_contents<R: tauri::Runtime>(
     app_handle: &AppHandle<R>,
     is_superseded: &impl Fn() -> bool,
 ) -> Result<Option<Vec<String>>, String> {
-    let root = PathBuf::from(folder_path);
+    walk_folder(folder_path, folder_path, EVENT_TYPE_INITIAL, app_handle, is_superseded)
+}
+
+/// The walk behind [`scan_folder_contents`], of `walk_path`: the watched
+/// folder `folder_path` itself, or a folder somewhere inside it. What it
+/// finds is reported to the window as `event_type`.
+fn walk_folder<R: tauri::Runtime>(
+    walk_path: &str,
+    folder_path: &str,
+    event_type: &str,
+    app_handle: &AppHandle<R>,
+    is_superseded: &impl Fn() -> bool,
+) -> Result<Option<Vec<String>>, String> {
+    let root = PathBuf::from(walk_path);
     let mut files = Vec::new();
     let mut dirs_to_visit = vec![root.clone()];
     // Folders already walked, by their real location, so a link that points
     // back up the tree is not followed round and round.
     let mut visited = HashSet::new();
-    if let Ok(real_root) = fs::canonicalize(&root) {
-        visited.insert(real_root);
+    let real_root = fs::canonicalize(&root).ok();
+    if let Some(real_root) = &real_root {
+        visited.insert(real_root.clone());
     }
+    // Walking a folder inside the watched folder, a link may lead out of it
+    // to somewhere else in the watched folder, which the initial scan has
+    // been through and this walk has not: a folder the new one is inside
+    // (`new/back -> ..`), or one beside it. Following it would list files that
+    // are already there a second time, as new ones, under the link.
+    let real_watched = if walk_path == folder_path {
+        None
+    } else {
+        fs::canonicalize(folder_path).ok()
+    };
+    let leads_elsewhere_in_watched_folder = |real: &Path| match (&real_root, &real_watched) {
+        (Some(real_root), Some(real_watched)) => {
+            real_root.starts_with(real) || (real.starts_with(real_watched) && !real.starts_with(real_root))
+        }
+        _ => false,
+    };
 
     while let Some(dir) = dirs_to_visit.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -438,7 +606,7 @@ pub fn scan_folder_contents<R: tauri::Runtime>(
             let path = entry.path();
             let file_change = FileChangeEvent {
                 path: path.to_string_lossy().to_string(),
-                event_type: EVENT_TYPE_INITIAL.to_string(),
+                event_type: event_type.to_string(),
                 timestamp: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_secs()),
@@ -450,7 +618,8 @@ pub fn scan_folder_contents<R: tauri::Runtime>(
                 upload::emit_file_upload_status(&relative_path, upload::STATUS_DIRECTORY, None, app_handle);
                 let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
                 let already_walked = is_link
-                    && fs::canonicalize(&path).is_ok_and(|real| !visited.insert(real));
+                    && fs::canonicalize(&path)
+                        .is_ok_and(|real| leads_elsewhere_in_watched_folder(&real) || !visited.insert(real));
                 if already_walked {
                     log::warn!("Not following {path:?}: it links to a folder already scanned");
                 } else {
@@ -481,6 +650,26 @@ pub fn enqueue_scanned_files<R: tauri::Runtime>(
     app_handle: &AppHandle<R>,
     is_superseded: &impl Fn() -> bool,
 ) {
+    enqueue_files(
+        files,
+        folder_path,
+        upload_queue,
+        upload_config,
+        EVENT_TYPE_INITIAL,
+        app_handle,
+        is_superseded,
+    );
+}
+
+fn enqueue_files<R: tauri::Runtime>(
+    files: Vec<String>,
+    folder_path: &str,
+    upload_queue: &UploadQueue,
+    upload_config: &UploadConfigState,
+    event_type: &str,
+    app_handle: &AppHandle<R>,
+    is_superseded: &impl Fn() -> bool,
+) {
     let total = files.len();
     for (queued, file) in files.into_iter().enumerate() {
         if is_superseded() {
@@ -495,10 +684,65 @@ pub fn enqueue_scanned_files<R: tauri::Runtime>(
             folder_path.to_string(),
             upload_queue,
             upload_config,
-            EVENT_TYPE_INITIAL,
+            event_type,
             app_handle,
         );
     }
+}
+
+/// Queue the files inside a folder that has just appeared in the watched
+/// folder `folder_path`. A folder that is moved or renamed is reported by the
+/// operating system as one change, to the folder; the files that came with it
+/// are not reported at all, and without this would wait for the next full
+/// scan. Does nothing if `path` is not a folder.
+///
+/// The files count as new, not as found by the initial scan: they were not in
+/// the watched folder before, so "ignore existing files" does not cover them.
+///
+/// Walks the folder, so call it from a thread that may block.
+#[doc(hidden)]
+pub fn queue_files_in_new_folder<R: tauri::Runtime>(
+    path: &str,
+    folder_path: &str,
+    upload_queue: &UploadQueue,
+    upload_config: &UploadConfigState,
+    app_handle: &AppHandle<R>,
+    is_superseded: &impl Fn() -> bool,
+) {
+    let folder = Path::new(path);
+    if !folder.is_dir() {
+        return;
+    }
+    if links_to_a_folder_it_is_inside(folder) {
+        log::warn!("Not following {folder:?}: it links to a folder it is inside");
+        return;
+    }
+    match walk_folder(path, folder_path, EVENT_TYPE_CREATED, app_handle, is_superseded) {
+        Ok(Some(files)) => enqueue_files(
+            files,
+            folder_path,
+            upload_queue,
+            upload_config,
+            EVENT_TYPE_CREATED,
+            app_handle,
+            is_superseded,
+        ),
+        Ok(None) => log::info!("Watch of {folder_path} superseded; not queueing files in {path}"),
+        Err(e) => log::warn!("Could not look inside new folder {path}: {e}"),
+    }
+}
+
+/// Whether this is a link to one of the folders it sits in. The initial scan
+/// never follows such a link, having walked the folder it points to on the
+/// way down; walked on its own it would list all of that folder a second time.
+fn links_to_a_folder_it_is_inside(folder: &Path) -> bool {
+    if !folder.symlink_metadata().is_ok_and(|details| details.is_symlink()) {
+        return false;
+    }
+    let (Some(parent), Ok(target)) = (folder.parent(), fs::canonicalize(folder)) else {
+        return false;
+    };
+    fs::canonicalize(parent).is_ok_and(|parent| parent.starts_with(target))
 }
 
 #[tauri::command]
