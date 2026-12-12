@@ -24,11 +24,6 @@ export interface UploadItem {
   retry_count: number;
 }
 
-export interface UploadEvent {
-  type: 'upload_progress' | 'upload_success' | 'upload_failed' | 'file_uploaded';
-  payload: any;
-}
-
 export interface FileUploadStatus {
   relative_path: string;
   status: 'pending' | 'queued' | 'uploading' | 'uploaded' | 'failed' | 'ignored' | 'directory';

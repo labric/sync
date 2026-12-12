@@ -5,7 +5,6 @@
 //! The stand-in answers the three requests the loop makes: `upload-urls`,
 //! the PUT to the URL it returned, and `confirm-upload`.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -297,7 +296,7 @@ impl Harness {
             }
         }
 
-        let queue: UploadQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let queue = UploadQueue::default();
         let config: UploadConfigState = Arc::new(Mutex::new(UploadConfig {
             server_url: server.url.clone(),
             upload_delay_ms: 0,
@@ -348,7 +347,7 @@ impl Harness {
     fn queue_paths(&self, paths: Vec<String>) {
         // Queued aside and moved over in one step, so the loop cannot take
         // the first files as a batch of their own before the rest arrive.
-        let staged: UploadQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let staged = UploadQueue::default();
         enqueue_scanned_files(
             paths,
             &self.dir.path().to_string_lossy(),
@@ -358,17 +357,21 @@ impl Harness {
             &|| false,
         );
         let mut staged = staged.lock();
-        self.queue.lock().extend(staged.drain(..));
+        let mut queue = self.queue.lock();
+        while let Some(item) = staged.pop_front() {
+            queue.push_back(item);
+        }
     }
 
     fn progress(&self) -> UploadProgress {
         self.progress.lock().clone()
     }
 
+    /// The status of the file with this `/`-separated name. Windows records
+    /// the path with its own separator.
     fn status(&self, name: &str) -> Option<FileUploadStatus> {
         let log = self.app.state::<UploadStatusLog>();
         let log = log.lock();
-        // On Windows the app reports a file in a subfolder as `run1\data.csv`
         log.iter()
             .find(|s| s.relative_path.replace('\\', "/") == name)
             .cloned()

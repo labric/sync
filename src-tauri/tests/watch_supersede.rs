@@ -7,7 +7,6 @@
 //! that build.rs injects via `rustc-link-arg-tests`, which cargo only applies
 //! to integration test targets.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -19,7 +18,7 @@ use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
 use uuid::Uuid;
 
 use labric_sync_lib::{
-    enqueue_scanned_files, scan_folder_contents, start_watching_impl, UploadConfig,
+    enqueue_scanned_files, scan_folder_contents, start_watching_impl, FileChangeLog, UploadConfig,
     UploadConfigState, UploadQueue, WatchGeneration, WatchStartOutcome, WatchedFolderState,
     WatcherState,
 };
@@ -70,7 +69,7 @@ fn fixture_folder() -> TempDir {
 }
 
 fn empty_queue() -> UploadQueue {
-    Arc::new(Mutex::new(VecDeque::new()))
+    UploadQueue::default()
 }
 
 fn default_config() -> UploadConfigState {
@@ -433,34 +432,42 @@ fn scan_fails_when_the_watched_folder_itself_cannot_be_read() {
     assert!(result.is_err());
 }
 
-// The watcher used to start only once the scan had finished, so a file that
-// appeared in a folder the scan had already listed was seen by neither.
-#[test]
-fn a_file_created_while_the_scan_is_running_is_queued() {
-    use tauri::Listener;
+/// Starts a watch and creates a file at the top of the folder once the scan
+/// is reporting files in a subfolder, by which time it has already listed the
+/// top and will not see the new file. Returns whether the file really was
+/// created before the scan finished, and whether it was queued.
+fn create_a_file_while_the_scan_is_running() -> (bool, bool) {
+    use tauri::Manager;
 
     let app = mock_app();
+    app.manage(FileChangeLog::default());
     let dir = TempDir::new();
     fs::write(dir.path().join("a.txt"), "a").unwrap();
     fs::create_dir(dir.path().join("sub")).unwrap();
-    fs::write(dir.path().join("sub").join("b.txt"), "b").unwrap();
-
-    // The scan lists the whole watched folder before it enters `sub`, so a
-    // file created at the top when it reports `sub/b.txt` is one it will not see.
-    let late = dir.path().join("late.txt");
-    let created = Arc::new(AtomicUsize::new(0));
-    {
-        let (late, created) = (late.clone(), created.clone());
-        app.listen("file_change", move |event| {
-            if event.payload().contains("b.txt") && created.fetch_add(1, Ordering::SeqCst) == 0 {
-                fs::write(&late, "late").unwrap();
-            }
-        });
+    // Enough files that the scan is still inside `sub` long after it enters it
+    for i in 0..3000 {
+        fs::write(dir.path().join("sub").join(format!("b{i:04}.txt")), "b").unwrap();
     }
+
+    let late = dir.path().join("late.txt");
+    let watched_folder: WatchedFolderState = Arc::new(Mutex::new(None));
+    let created_mid_scan = {
+        let (late, watched_folder) = (late.clone(), watched_folder.clone());
+        let log = app.state::<FileChangeLog>().inner().clone();
+        let sub = dir.path().join("sub").join("b").to_string_lossy().to_string();
+        std::thread::spawn(move || {
+            while !log.lock().iter().any(|change| change.path.starts_with(&sub)) {
+                std::thread::yield_now();
+            }
+            fs::write(&late, "late").unwrap();
+            // The watched folder is published only after the scan has finished
+            watched_folder.lock().is_none()
+        })
+    };
 
     let queue = empty_queue();
     let generation: WatchGeneration = Arc::new(AtomicU64::new(1));
-    // Held to the end of the test: dropping it stops the watcher
+    // Held to the end: dropping it stops the watcher
     let watcher_state: WatcherState = Arc::new(Mutex::new(None));
     let outcome = start_watching_impl(
         dir.path_str(),
@@ -468,13 +475,13 @@ fn a_file_created_while_the_scan_is_running_is_queued() {
         &watcher_state,
         &queue,
         &default_config(),
-        &Arc::new(Mutex::new(None)),
+        &watched_folder,
         &generation,
         1,
     )
     .expect("start failed");
     assert!(matches!(outcome, WatchStartOutcome::Started));
-    assert!(created.load(Ordering::SeqCst) > 0, "the file was never created");
+    let created_mid_scan = created_mid_scan.join().unwrap();
     assert!(late.exists());
 
     let is_queued = || queued_paths(&queue).iter().any(|path| path.ends_with("late.txt"));
@@ -482,5 +489,21 @@ fn a_file_created_while_the_scan_is_running_is_queued() {
     while !is_queued() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(is_queued(), "queued: {:?}", queued_paths(&queue));
+    (created_mid_scan, is_queued())
+}
+
+// The watcher used to start only once the scan had finished, so a file that
+// appeared in a folder the scan had already listed was seen by neither.
+#[test]
+fn a_file_created_while_the_scan_is_running_is_queued() {
+    // On a machine busy enough that the file is only created after the scan
+    // has finished, the attempt shows nothing either way and is made again
+    for _ in 0..5 {
+        let (created_mid_scan, queued) = create_a_file_while_the_scan_is_running();
+        if created_mid_scan {
+            assert!(queued, "a file created while the scan was running was not queued");
+            return;
+        }
+    }
+    panic!("the file was never created while the scan was still running");
 }

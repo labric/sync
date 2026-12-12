@@ -7,7 +7,6 @@
 //! watch_supersede.rs: on Windows the test binary needs the Common Controls
 //! v6 manifest that build.rs injects via `rustc-link-arg-tests`.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -15,11 +14,11 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
-use tauri::Manager;
+use tauri::{Listener, Manager};
 use uuid::Uuid;
 
 use labric_sync_lib::{
-    emit_file_upload_status, scan_folder_contents, start_watching_impl, FileChangeEvent,
+    emit_file_upload_status, scan_folder_contents, send_activity_now, start_watching_impl, FileChangeEvent,
     FileChangeLog, UploadConfig, UploadConfigState, UploadQueue, UploadStatusLog, WatchGeneration,
     WatchStartOutcome, WatchedFolderState, WatcherState, MAX_FILE_CHANGE_LOG,
     MAX_UPLOAD_STATUS_LOG,
@@ -27,8 +26,8 @@ use labric_sync_lib::{
 
 /// Mock app with both backlogs managed, the way run() manages them
 fn mock_app() -> tauri::App<MockRuntime> {
-    let file_change_log: FileChangeLog = Arc::new(Mutex::new(VecDeque::new()));
-    let upload_status_log: UploadStatusLog = Arc::new(Mutex::new(Vec::new()));
+    let file_change_log = FileChangeLog::default();
+    let upload_status_log = UploadStatusLog::default();
     mock_builder()
         // start_watching_impl persists the watched folder via the store plugin
         .plugin(tauri_plugin_store::Builder::default().build())
@@ -159,7 +158,7 @@ fn start_watching_clears_backlog_from_previous_folder() {
     let watcher_state: WatcherState = Arc::new(Mutex::new(None));
     let watched_folder: WatchedFolderState = Arc::new(Mutex::new(None));
     let generation: WatchGeneration = Arc::new(AtomicU64::new(1));
-    let queue: UploadQueue = Arc::new(Mutex::new(VecDeque::new()));
+    let queue = UploadQueue::default();
     let config: UploadConfigState = Arc::new(Mutex::new(UploadConfig::default()));
 
     let outcome = start_watching_impl(
@@ -189,13 +188,72 @@ fn status_log_keeps_latest_status_per_path() {
     emit_file_upload_status("a.txt", "uploaded", None, app.handle());
 
     let log = app.state::<UploadStatusLog>();
-    let log = log.lock();
+    let log: Vec<_> = log.lock().iter().cloned().collect();
     assert_eq!(log.len(), 2);
-    // Updating a path keeps its original position (mirrors the frontend Map)
-    assert_eq!(log[0].relative_path, "a.txt");
-    assert_eq!(log[0].status, "uploaded");
-    assert_eq!(log[1].relative_path, "b.txt");
-    assert_eq!(log[1].status, "queued");
+    // A path whose status changes goes to the back (mirrors the frontend Map)
+    assert_eq!(log[0].relative_path, "b.txt");
+    assert_eq!(log[0].status, "queued");
+    assert_eq!(log[1].relative_path, "a.txt");
+    assert_eq!(log[1].status, "uploaded");
+}
+
+// The window holds as many statuses as the log. Were a status to keep its
+// first place when it changed, the oldest file's final status would be the
+// first evicted by a newer file's, in the log or (sent gathered) the window.
+#[test]
+fn a_status_that_changes_again_is_not_the_next_evicted() {
+    let app = mock_app();
+    for i in 0..MAX_UPLOAD_STATUS_LOG {
+        emit_file_upload_status(&format!("f{i}.txt"), "queued", None, app.handle());
+    }
+
+    emit_file_upload_status("f0.txt", "uploading", None, app.handle());
+    emit_file_upload_status("new.txt", "queued", None, app.handle());
+    emit_file_upload_status("f0.txt", "uploaded", None, app.handle());
+
+    let log = app.state::<UploadStatusLog>();
+    let log: Vec<_> = log.lock().iter().cloned().collect();
+    assert_eq!(log.len(), MAX_UPLOAD_STATUS_LOG);
+    assert_eq!(log[0].relative_path, "f2.txt");
+    let last = &log[log.len() - 1];
+    assert_eq!((last.relative_path.as_str(), last.status.as_str()), ("f0.txt", "uploaded"));
+}
+
+#[test]
+fn start_watching_clears_upload_statuses_from_previous_folder() {
+    let app = mock_app();
+    let dir = fixture_folder();
+    // One already in the log, as after a send, and one still waiting to be sent
+    emit_file_upload_status("stale.txt", "uploaded", None, app.handle());
+    send_activity_now(app.handle());
+    emit_file_upload_status("stale-unsent.txt", "uploaded", None, app.handle());
+    let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+    {
+        let sent = sent.clone();
+        app.listen("file_upload_statuses", move |event| sent.lock().push(event.payload().to_string()));
+    }
+
+    let outcome = start_watching_impl(
+        dir.path_str(),
+        app.handle(),
+        &Arc::new(Mutex::new(None)),
+        &UploadQueue::default(),
+        &Arc::new(Mutex::new(UploadConfig::default())),
+        &Arc::new(Mutex::new(None)),
+        &Arc::new(AtomicU64::new(1)),
+        1,
+    )
+    .expect("start failed");
+    send_activity_now(app.handle());
+
+    assert!(matches!(outcome, WatchStartOutcome::Started));
+    let log = app.state::<UploadStatusLog>();
+    let held: Vec<String> = log.lock().iter().map(|status| status.relative_path.clone()).collect();
+    assert!(!held.iter().any(|path| path.starts_with("stale")), "{held:?}");
+    assert!(held.contains(&"a.txt".to_string()), "{held:?}");
+    let sent = sent.lock().join("\n");
+    assert!(!sent.contains("stale"), "{sent}");
+    assert!(sent.contains("a.txt"), "{sent}");
 }
 
 #[test]
@@ -207,7 +265,7 @@ fn status_log_is_capped_and_evicts_oldest() {
     }
 
     let log = app.state::<UploadStatusLog>();
-    let log = log.lock();
+    let log: Vec<_> = log.lock().iter().cloned().collect();
     assert_eq!(log.len(), MAX_UPLOAD_STATUS_LOG);
     assert_eq!(log[0].relative_path, "f5.txt");
     assert_eq!(

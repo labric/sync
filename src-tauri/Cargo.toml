@@ -1,6 +1,6 @@
 [package]
 name = "labric-sync"
-version = "0.2.21"
+version = "0.2.22"
 description = "Labric Sync desktop app"
 authors = ["Labric"]
 edition = "2021"
@@ -25,7 +25,9 @@ tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-notify = { version = "6.1.1", features = ["macos_kqueue"] }
+# Default features, so FSEvents on macOS: the kqueue backend keeps a file
+# descriptor open for every watched file, and a large folder runs out of them.
+notify = "6.1.1"
 tokio = { version = "1.0", features = ["full"] }
 uuid = { version = "1.0", features = ["v4"] }
 sysinfo = "0.31"
@@ -55,3 +57,6 @@ tauri = { version = "2", features = ["test"] }
 http = "0.2"
 tokio = { version = "1.0", features = ["test-util"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+# For the test that lowers the open-file limit
+libc = "0.2"

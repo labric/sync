@@ -3,21 +3,23 @@ use chrono::{DateTime, Utc};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Runtime};
 use tauri_plugin_store::StoreExt;
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
 
 use futures::stream::{self, StreamExt};
 
+use crate::activity::{record_upload_progress, record_upload_status, UploadStatusLog};
 use crate::http_client::{
     check_response, check_sync_failure, check_sync_response, HttpFailure, SharedHttpClient,
     API_TIMEOUT,
 };
+use crate::keyed_queue::{Keyed, KeyedQueue};
 use crate::sync_token::is_expired;
 use crate::{EVENT_TYPE_INITIAL, EVENT_TYPE_MODIFIED};
 
@@ -108,21 +110,23 @@ pub struct FileUploadStatus {
     pub error: Option<String>,
 }
 
-pub type UploadQueue = Arc<Mutex<VecDeque<UploadItem>>>;
+/// Files waiting to be uploaded, oldest first, one entry per path. Filed by
+/// path so that queueing a file does not walk the queue: the first scan of a
+/// large folder queues every file in it.
+pub type UploadQueue = Arc<Mutex<KeyedQueue<UploadItem>>>;
+
+impl Keyed for UploadItem {
+    fn key(&self) -> &str {
+        &self.path
+    }
+}
+
 /// Bumped, under the queue lock, each time the queue is cleared. A batch taken
 /// before the clear (from an organization the device has since left) still goes
 /// out with its old token, which the server refuses, and is not put back.
 pub type UploadQueueGeneration = Arc<AtomicU64>;
 pub type UploadConfigState = Arc<Mutex<UploadConfig>>;
 pub type UploadProgressState = Arc<Mutex<UploadProgress>>;
-// Latest status per relative path, in first-seen order so the oldest entries
-// can be evicted. Events emitted before the webview loads (e.g. during the
-// initial scan of a watch resumed at startup) are dropped by Tauri, so the
-// frontend replays this backlog on mount via get_upload_status_backlog.
-pub type UploadStatusLog = Arc<Mutex<Vec<FileUploadStatus>>>;
-
-#[doc(hidden)]
-pub const MAX_UPLOAD_STATUS_LOG: usize = 1000;
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct SessionContext {
@@ -229,34 +233,21 @@ pub fn emit_file_upload_status<R: Runtime>(
     error: Option<String>,
     app_handle: &AppHandle<R>,
 ) {
-    let upload_status = FileUploadStatus {
-        relative_path: relative_path.to_string(),
-        status: status.to_string(),
-        error,
-    };
-    // Record before emitting so a frontend mounting concurrently sees the
-    // status either live or in the backlog, never neither
-    if let Some(log) = app_handle.try_state::<UploadStatusLog>() {
-        let mut log = log.lock();
-        if let Some(existing) = log.iter_mut().find(|s| s.relative_path == relative_path) {
-            *existing = upload_status.clone();
-        } else {
-            if log.len() >= MAX_UPLOAD_STATUS_LOG {
-                log.remove(0);
-            }
-            log.push(upload_status.clone());
-        }
-    }
-    if let Err(e) = app_handle.emit("file_upload_status", &upload_status) {
-        warn!("Failed to emit file upload status event: {e}");
-    }
+    record_upload_status(
+        app_handle,
+        FileUploadStatus {
+            relative_path: relative_path.to_string(),
+            status: status.to_string(),
+            error,
+        },
+    );
 }
 
 #[tauri::command]
 pub fn get_upload_status_backlog(
     log: tauri::State<'_, UploadStatusLog>,
 ) -> Result<Vec<FileUploadStatus>, String> {
-    Ok(log.lock().clone())
+    Ok(log.lock().iter().cloned().collect())
 }
 
 /// Whether a path relative to the watched folder matches an ignore pattern.
@@ -391,9 +382,7 @@ pub fn add_to_upload_queue_with_event_type<R: Runtime>(
             };
 
             let mut queue = upload_queue.lock();
-            let had_duplicate = queue.iter().any(|item| item.path == file_path);
-            queue.retain(|item| item.path != file_path);
-            queue.push_back(upload_item);
+            let had_duplicate = queue.push_back(upload_item).is_some();
 
             if had_duplicate {
                 debug!(
@@ -847,31 +836,20 @@ fn is_ready(item: &UploadItem, now_ms: u64, delay_ms: u64) -> bool {
 /// first. An item waiting out a retry delay does not hold back the items
 /// behind it.
 fn collect_ready_items(
-    queue: &mut VecDeque<UploadItem>,
+    queue: &mut KeyedQueue<UploadItem>,
     delay_ms: u64,
     limit: usize,
 ) -> Vec<UploadItem> {
     let now_ms = now_millis();
-    if !queue.iter().any(|item| is_ready(item, now_ms, delay_ms)) {
-        return Vec::new();
-    }
+    let ready = queue.take_where(limit, |item| is_ready(item, now_ms, delay_ms));
 
-    let mut ready = Vec::new();
-    let mut waiting = VecDeque::with_capacity(queue.len());
-    for item in queue.drain(..) {
-        if ready.len() < limit && is_ready(&item, now_ms, delay_ms) {
-            ready.push(item);
-        } else {
-            waiting.push_back(item);
-        }
+    if !ready.is_empty() {
+        debug!(
+            "Collected {} ready files for batch processing (queue remaining: {})",
+            ready.len(),
+            queue.len()
+        );
     }
-    *queue = waiting;
-
-    debug!(
-        "Collected {} ready files for batch processing (queue remaining: {})",
-        ready.len(),
-        queue.len()
-    );
 
     ready
 }
@@ -902,7 +880,9 @@ fn take_batch(
     })
 }
 
-/// Puts items back on the queue, unless it was cleared after their batch was taken.
+/// Puts items back on the queue, unless it was cleared after their batch was
+/// taken. A file that changed and was queued again in the meantime keeps that
+/// newer entry, so it is not uploaded twice.
 fn requeue(
     queue: &UploadQueue,
     generation: &UploadQueueGeneration,
@@ -911,7 +891,9 @@ fn requeue(
 ) {
     let mut queue = queue.lock();
     if generation.load(Ordering::SeqCst) == batch_generation {
-        queue.extend(items);
+        for item in items {
+            queue.push_back_if_absent(item);
+        }
     }
 }
 
@@ -953,7 +935,7 @@ impl<R: Runtime> UploadTracker<R> {
         let mut progress = self.progress.lock();
         change(&mut progress);
         progress.total_queued = self.queue.lock().len();
-        let _ = self.app_handle.emit("upload_progress", &*progress);
+        record_upload_progress(&self.app_handle, &progress);
     }
 
     fn taken(&self, count: usize) {
@@ -967,8 +949,6 @@ impl<R: Runtime> UploadTracker<R> {
     }
 
     fn uploaded(&self, item: &UploadItem) {
-        let _ = self.app_handle.emit("file_uploaded", &item.relative_path);
-        let _ = self.app_handle.emit("upload_success", &item.relative_path);
         emit_file_upload_status(&item.relative_path, STATUS_UPLOADED, None, &self.app_handle);
         self.update(|progress| {
             progress.total_uploaded += 1;
@@ -1594,6 +1574,59 @@ mod tests {
         assert_eq!(paths(&queue), ["a", "b"]);
     }
 
+    // The file changed while its batch was being uploaded and was queued
+    // again; putting the failed attempt back as well would upload it twice.
+    #[test]
+    fn a_failed_file_that_was_queued_again_meanwhile_is_not_put_back_a_second_time() {
+        let queue = queue_of(&["a", "b"]);
+        let generation = UploadQueueGeneration::default();
+        let mut batch =
+            take_batch(&queue, &generation, Some("token".to_string()), 0, MAX_BATCH_SIZE).unwrap();
+        queue.lock().push_back(UploadItem {
+            path: "a".to_string(),
+            relative_path: "a".to_string(),
+            timestamp: 7,
+            retry_count: 0,
+        });
+
+        for item in &mut batch.items {
+            item.retry_count = 1;
+        }
+        requeue(&queue, &generation, batch.generation, batch.items);
+
+        assert_eq!(paths(&queue), ["a", "b"]);
+        let queue = queue.lock();
+        // The newer entry for `a` is the one kept
+        assert_eq!(queue.get("a").map(|item| (item.timestamp, item.retry_count)), Some((7, 0)));
+        assert_eq!(queue.get("b").map(|item| item.retry_count), Some(1));
+    }
+
+    // Queueing used to compare each file against every file already queued,
+    // which is hours of work for a folder this size rather than a moment.
+    #[test]
+    fn queueing_a_very_large_number_of_files_does_not_walk_the_queue_for_each() {
+        const FILES: u64 = 200_000;
+        let started = std::time::Instant::now();
+        let mut queue = KeyedQueue::new();
+
+        for round in 0..2 {
+            for file in 0..FILES {
+                queue.push_back(UploadItem {
+                    path: format!("/watched/folder/run-{:04}/reading-{file:07}.csv", file / 1000),
+                    relative_path: String::new(),
+                    timestamp: round,
+                    retry_count: 0,
+                });
+            }
+        }
+        let taken = collect_ready_items(&mut queue, 0, MAX_BATCH_SIZE);
+
+        assert_eq!(queue.len() + taken.len(), FILES as usize);
+        assert!(queue.iter().all(|item| item.timestamp == 1));
+        // Generous: this takes well under a second, and took minutes before
+        assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
+    }
+
     fn patterns(patterns: &[&str]) -> Vec<String> {
         patterns.iter().map(|pattern| pattern.to_string()).collect()
     }
@@ -1635,20 +1668,20 @@ mod tests {
 
     #[test]
     fn a_file_waiting_to_retry_does_not_hold_back_the_files_behind_it() {
-        let mut queue: VecDeque<UploadItem> =
-            [item("retrying", now_millis() + 60_000), item("ready", 0)].into();
+        let mut queue: KeyedQueue<UploadItem> =
+            [item("retrying", now_millis() + 60_000), item("ready", 0)].into_iter().collect();
 
         let taken = collect_ready_items(&mut queue, 0, MAX_BATCH_SIZE);
 
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].path, "ready");
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].path, "retrying");
+        assert_eq!(queue.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["retrying"]);
     }
 
     #[test]
     fn a_batch_takes_no_more_than_its_limit_and_keeps_the_rest_in_order() {
-        let mut queue: VecDeque<UploadItem> = [item("a", 0), item("b", 0), item("c", 0)].into();
+        let mut queue: KeyedQueue<UploadItem> =
+            [item("a", 0), item("b", 0), item("c", 0)].into_iter().collect();
 
         let taken = collect_ready_items(&mut queue, 0, 2);
 
