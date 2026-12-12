@@ -74,19 +74,6 @@ impl<T: Keyed> KeyedQueue<T> {
         true
     }
 
-    /// Replaces the entry with the same key where it stands, or puts the
-    /// entry at the back if its key is new.
-    pub fn set(&mut self, entry: T) {
-        match self.positions.get(entry.key()) {
-            Some(position) => {
-                self.entries.insert(*position, entry);
-            }
-            None => {
-                self.push_back(entry);
-            }
-        }
-    }
-
     pub fn remove(&mut self, key: &str) -> Option<T> {
         let position = self.positions.remove(key)?;
         self.entries.remove(&position)
@@ -198,18 +185,6 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_set_again_keeps_its_place() {
-        let mut queue: KeyedQueue<Entry> = [Entry("a", 1), Entry("b", 1)].into_iter().collect();
-
-        queue.set(Entry("a", 2));
-        queue.set(Entry("c", 1));
-
-        assert_eq!(keys(&queue), ["a", "b", "c"]);
-        assert_eq!(queue.get("a"), Some(&Entry("a", 2)));
-        assert_consistent(&queue);
-    }
-
-    #[test]
     fn entries_leave_from_the_front() {
         let mut queue: KeyedQueue<Entry> = [Entry("a", 1), Entry("b", 1), Entry("c", 1)].into_iter().collect();
 
@@ -287,11 +262,7 @@ mod tests {
                     assert_eq!(queue.push_back_if_absent(entry), absent);
                 }
                 3 => {
-                    match list.iter_mut().find(|e| e.0 == key) {
-                        Some(existing) => *existing = entry.clone(),
-                        None => list.push(entry.clone()),
-                    }
-                    queue.set(entry);
+                    assert_eq!(queue.get(key), list.iter().find(|e| e.0 == key));
                 }
                 4 => {
                     let expected = list.iter().position(|e| e.0 == key).map(|at| list.remove(at));

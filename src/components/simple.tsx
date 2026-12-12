@@ -301,7 +301,11 @@ export default function Simple() {
       }
 
       setSelectedFolder(folderPath);
-      setFileChanges([]); // Clear previous changes
+      // Clear the previous folder's changes and statuses. Statuses go by a
+      // file's path inside the folder, so one left behind would show against
+      // a file of the same name in the new folder.
+      setFileChanges([]);
+      setUploadStatuses(new Map());
 
       // Add to recent directories
       await pushRecent(folderPath);
@@ -330,6 +334,7 @@ export default function Simple() {
       await invoke("stop_watching");
       setSelectedFolder("");
       setFileChanges([]);
+      setUploadStatuses(new Map());
     } catch (err) {
       console.error("Failed to stop watching:", err);
     }

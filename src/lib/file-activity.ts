@@ -53,14 +53,17 @@ export function withFileChangeBacklog(
   );
 }
 
-// Past the limit, the status held longest makes room. A status that is
-// replaced keeps its place, as it does in the backend's own log.
+// Past the limit, the status that changed longest ago makes room. A status
+// that changes again goes to the back, as it does in the backend's own log:
+// the backend sends only the latest status per file, and this way the window
+// ends up holding the same as if it had been sent every one.
 function hold(
   statuses: UploadStatuses,
   path: string,
   status: FileUploadStatus["status"],
   limit: number
 ) {
+  statuses.delete(path);
   statuses.set(path, status);
   if (statuses.size > limit) {
     const oldest = statuses.keys().next().value;

@@ -44,9 +44,9 @@ pub const MAX_UPLOAD_STATUS_LOG: usize = 1000;
 // backlog on mount via get_file_change_backlog.
 #[doc(hidden)]
 pub type FileChangeLog = Arc<Mutex<KeyedQueue<FileChangeEvent>>>;
-// Latest status per relative path, in first-seen order so the oldest entries
-// can be evicted. Replayed by the frontend on mount for the same reason, via
-// get_upload_status_backlog.
+// Latest status per relative path, the one that changed longest ago first so
+// it is the one evicted. Replayed by the frontend on mount for the same
+// reason, via get_upload_status_backlog.
 #[doc(hidden)]
 pub type UploadStatusLog = Arc<Mutex<KeyedQueue<FileUploadStatus>>>;
 
@@ -143,23 +143,38 @@ pub fn record_file_change<R: Runtime>(app_handle: &AppHandle<R>, event: FileChan
     });
 }
 
-/// Forgets the file changes of a folder that is no longer watched, including
-/// any not yet sent, matching the frontend clearing its list.
-pub fn clear_file_changes<R: Runtime>(app_handle: &AppHandle<R>) {
+/// Forgets the file changes and upload statuses of a folder that is no
+/// longer watched, including any not yet sent, matching the frontend clearing
+/// its own. Statuses go by a file's path inside the watched folder, so one
+/// left behind would show against a file of the same name in the next folder.
+///
+/// The upload totals are not a folder's, and are left alone.
+pub fn clear_folder_activity<R: Runtime>(app_handle: &AppHandle<R>) {
     if let Some(log) = app_handle.try_state::<FileChangeLog>() {
         log.lock().clear();
     }
-    outbox(app_handle).unsent.lock().changes.clear();
+    if let Some(log) = app_handle.try_state::<UploadStatusLog>() {
+        log.lock().clear();
+    }
+    let outbox = outbox(app_handle);
+    let mut unsent = outbox.unsent.lock();
+    unsent.changes.clear();
+    unsent.statuses.clear();
 }
 
 pub fn record_upload_status<R: Runtime>(app_handle: &AppHandle<R>, status: FileUploadStatus) {
     if let Some(log) = app_handle.try_state::<UploadStatusLog>() {
         let mut log = log.lock();
-        log.set(status.clone());
+        log.push_back(status.clone());
         log.keep_newest(MAX_UPLOAD_STATUS_LOG);
     }
+    // A status that changes again goes to the back, here, in the log above
+    // and in the window alike. Sent in the order they last changed, gathered
+    // statuses then leave the window holding exactly what it would hold had
+    // each been sent on its own; a status that kept its first place could be
+    // evicted by a newer file's and lose its final value.
     note(app_handle, |unsent| {
-        unsent.statuses.set(status);
+        unsent.statuses.push_back(status);
         unsent.statuses.keep_newest(MAX_UPLOAD_STATUS_LOG);
     });
 }
