@@ -41,7 +41,7 @@ mod keyed_queue;
 pub use keyed_queue::KeyedQueue;
 
 mod activity;
-use activity::{clear_file_changes, record_file_change};
+use activity::{clear_folder_activity, record_file_change};
 // Public so integration tests can read what is sent to the window; not a real API
 #[doc(hidden)]
 pub use activity::{
@@ -249,9 +249,9 @@ pub fn start_watching_impl<R: tauri::Runtime>(
         *watcher = None;
     }
 
-    // Drop backlog entries from any previously watched folder, matching the
-    // frontend clearing its list when the watched folder changes
-    clear_file_changes(app_handle);
+    // Drop backlog entries and upload statuses from any previously watched
+    // folder, matching the frontend clearing its own when the folder changes
+    clear_folder_activity(app_handle);
 
     let app_handle_clone = app_handle.clone();
     let folder_path_clone = folder_path.clone();
@@ -518,8 +518,8 @@ async fn stop_watching(
     *watched_folder.lock() = None;
     let _ = app_handle.emit(WATCHED_FOLDER_CHANGED_EVENT, None::<String>);
 
-    // Match the frontend, which clears its file list on stop
-    clear_file_changes(&app_handle);
+    // Match the frontend, which clears its file list and statuses on stop
+    clear_folder_activity(&app_handle);
 
     // The user explicitly stopped watching, so don't resume on next launch
     if let Ok(store) = app_handle.store(SETTINGS_STORE_FILENAME) {

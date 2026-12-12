@@ -30,10 +30,22 @@ function oneAtATime(shown: Change[], changes: Change[], limit: number): Change[]
 function statusesOneAtATime(held: Statuses, statuses: Status[], limit: number) {
   for (const s of statuses) {
     held = new Map(held);
+    held.delete(s.relative_path);
     held.set(s.relative_path, s.status);
     if (held.size > limit) held.delete(held.keys().next().value!);
   }
   return held;
+}
+
+// What the backend sends for these statuses when it gathers them: the latest
+// per file, in the order they last changed, and no more than the limit.
+function asSentGathered(statuses: Status[], limit: number): Status[] {
+  const latest = new Map<string, Status>();
+  for (const s of statuses) {
+    latest.delete(s.relative_path);
+    latest.set(s.relative_path, s);
+  }
+  return [...latest.values()].slice(-limit);
 }
 
 // A small repeatable random source, so a failure can be reproduced
@@ -129,9 +141,34 @@ test('a status replaces the one held for the same file', () => {
     { relative_path: 'a', status: 'uploaded' },
   ]);
   assert.deepEqual([...held], [
-    ['a', 'uploaded'],
     ['b', 'queued'],
+    ['a', 'uploaded'],
   ]);
+});
+
+// The file held longest gets a status, then a new file arrives, then the
+// first file's final status. Sent gathered that is two statuses, and the new
+// file's must not push the first file out for good.
+test('a file whose status changes around a new file keeps its final status at the limit', () => {
+  const held: Statuses = new Map([
+    ['a', 'queued'],
+    ['b', 'queued'],
+    ['c', 'queued'],
+  ]);
+  const statuses: Status[] = [
+    { relative_path: 'a', status: 'uploading' },
+    { relative_path: 'new', status: 'queued' },
+    { relative_path: 'a', status: 'uploaded' },
+  ];
+
+  const gathered = withUploadStatuses(held, asSentGathered(statuses, 3), 3);
+
+  assert.deepEqual([...gathered], [
+    ['c', 'queued'],
+    ['new', 'queued'],
+    ['a', 'uploaded'],
+  ]);
+  assert.deepEqual([...gathered], [...statusesOneAtATime(held, statuses, 3)]);
 });
 
 test('the statuses held longest are dropped past the limit', () => {
@@ -161,7 +198,7 @@ test('gathered statuses leave the same statuses as one at a time', () => {
         relative_path: `f${Math.floor(next() * 20)}`,
         status: kinds[Math.floor(next() * kinds.length)],
       }));
-      gathered = withUploadStatuses(gathered, statuses, limit);
+      gathered = withUploadStatuses(gathered, asSentGathered(statuses, limit), limit);
       single = statusesOneAtATime(single, statuses, limit);
       assert.deepEqual([...gathered], [...single], `run ${run}, event ${event}`);
     }
@@ -191,9 +228,10 @@ test('a live status wins over the backlog and the oldest backlog entries go firs
     ],
     2
   );
+  // The live one is the newest of them, so it is last to be dropped
   assert.deepEqual([...held], [
-    ['live', 'uploaded'],
     ['new', 'queued'],
+    ['live', 'uploaded'],
   ]);
 });
 

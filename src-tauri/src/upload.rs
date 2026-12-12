@@ -949,8 +949,6 @@ impl<R: Runtime> UploadTracker<R> {
     }
 
     fn uploaded(&self, item: &UploadItem) {
-        let _ = self.app_handle.emit("file_uploaded", &item.relative_path);
-        let _ = self.app_handle.emit("upload_success", &item.relative_path);
         emit_file_upload_status(&item.relative_path, STATUS_UPLOADED, None, &self.app_handle);
         self.update(|progress| {
             progress.total_uploaded += 1;
