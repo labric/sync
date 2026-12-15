@@ -6,10 +6,6 @@
 //! `#[ignore]`d ones print timings for much larger folders:
 //!
 //!     cargo test --test large_folder -- --ignored --nocapture --test-threads=1
-//!
-//! Lives in an integration test target for the same reason as
-//! watch_supersede.rs: on Windows the test binary needs the Common Controls
-//! v6 manifest that build.rs injects via `rustc-link-arg-tests`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
