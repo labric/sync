@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { listenThenStart } from '@/lib/listen-then-start';
 import { getAccessToken } from '@/lib/store';
 
 interface HeartbeatResponse {
@@ -25,6 +26,7 @@ export function useHeartbeat(url: string) {
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
+    let cancelled = false;
 
     const initializeHeartbeat = async () => {
       try {
@@ -35,18 +37,16 @@ export function useHeartbeat(url: string) {
         }
 
         setHeartbeatState(prev => ({ ...prev, is_loading: true, error: null }));
-        
-        // Start the service and listen for updates simultaneously
-        const [, unlistenStatus] = await Promise.all([
-          invoke('start_heartbeat_service', { url, token }),
-          listen<HeartbeatStatus>('heartbeat_status', (event) => {
+
+        unlisten = await listenThenStart(
+          () => listen<HeartbeatStatus>('heartbeat_status', (event) => {
             setHeartbeatState(event.payload);
           }),
-        ]);
+          () => invoke('start_heartbeat_service', { url, token }),
+          () => cancelled,
+        );
+        if (!unlisten) return;
 
-        unlisten = () => {
-          unlistenStatus();
-        };
         // Set loading to false once service is started, events will update with actual status
         setHeartbeatState(prev => ({ ...prev, is_loading: false }));
         console.log('Heartbeat service initialized successfully');
@@ -63,6 +63,7 @@ export function useHeartbeat(url: string) {
     initializeHeartbeat();
 
     return () => {
+      cancelled = true;
       unlisten?.();
       invoke('stop_heartbeat_service').catch(console.error);
     };
