@@ -2,10 +2,6 @@
 //! system's own watcher underneath (FSEvents on macOS, inotify on Linux,
 //! ReadDirectoryChangesW on Windows): which files end up queued for upload,
 //! and what the window is told happened to them.
-//!
-//! Lives in an integration test target for the same reason as
-//! watch_supersede.rs: on Windows the test binary needs the Common Controls
-//! v6 manifest that build.rs injects via `rustc-link-arg-tests`.
 
 use std::fs;
 use std::path::{Path, PathBuf};

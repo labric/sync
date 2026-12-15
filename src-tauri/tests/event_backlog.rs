@@ -2,10 +2,6 @@
 //! and `file_upload_status` events emitted before the webview registered its
 //! listeners (Tauri drops emits that have no listener, so without the backlog
 //! the initial scan of a watch resumed at startup was invisible in the UI).
-//!
-//! Lives in an integration test target for the same reason as
-//! watch_supersede.rs: on Windows the test binary needs the Common Controls
-//! v6 manifest that build.rs injects via `rustc-link-arg-tests`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
