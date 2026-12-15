@@ -20,7 +20,7 @@
     "@tanstack/react-router": "^1.168.10",
     "@tanstack/react-router-devtools": "^1.166.11",
     "@tauri-apps/api": "^2.13.0",
-    "@tauri-apps/plugin-autostart": "^2.7.0",
+    "@tauri-apps/plugin-autostart": "^2.5.1",
     "@tauri-apps/plugin-dialog": "~2.9.0",
     "@tauri-apps/plugin-http": "~2.10.0",
     "@tauri-apps/plugin-opener": "~2.7.3",
