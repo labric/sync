@@ -1,11 +1,6 @@
 //! Tests for the watch start/stop supersede logic: a start that is overtaken
 //! by a newer start/stop request must abort without queueing uploads or
 //! disturbing state owned by the newer request.
-//!
-//! These live in an integration test target (not `#[cfg(test)]` in lib.rs)
-//! because on Windows the test binary needs the Common Controls v6 manifest
-//! that build.rs injects via `rustc-link-arg-tests`, which cargo only applies
-//! to integration test targets.
 
 use std::fs;
 use std::path::{Path, PathBuf};
