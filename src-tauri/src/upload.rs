@@ -222,6 +222,8 @@ enum PutFailure {
     /// The file is no longer the one that was hashed, so the upload URL made
     /// for that hash must not be used for it.
     FileChanged,
+    /// Another program has the file locked.
+    InUse,
     Failed(HttpFailure),
 }
 
@@ -543,6 +545,22 @@ enum Prepared {
     /// The file is there but could not be read, for example while another
     /// program still has it locked.
     Unreadable(UploadItem, String),
+    /// Another program has the file locked.
+    InUse(UploadItem),
+}
+
+/// Windows reports a file that another program has locked as
+/// `ERROR_SHARING_VIOLATION` (32) or `ERROR_LOCK_VIOLATION` (33).
+fn is_in_use(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+fn unreadable(item: UploadItem, error: std::io::Error) -> Prepared {
+    if is_in_use(&error) {
+        Prepared::InUse(item)
+    } else {
+        Prepared::Unreadable(item, format!("Could not read the file: {error}"))
+    }
 }
 
 /// Reads what the server needs to know about one queued file. The content is
@@ -552,7 +570,7 @@ async fn prepare_item(item: UploadItem, cache: &HashCacheState) -> Prepared {
         Ok(metadata) if metadata.is_file() => metadata,
         Ok(_) => return Prepared::Gone,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Prepared::Gone,
-        Err(e) => return Prepared::Unreadable(item, format!("Could not read the file: {e}")),
+        Err(e) => return unreadable(item, e),
     };
     let size = metadata.len();
     let modified = modified_ns(&metadata);
@@ -572,9 +590,7 @@ async fn prepare_item(item: UploadItem, cache: &HashCacheState) -> Prepared {
             let crc32c = match hashed {
                 Ok(Ok(crc32c)) => crc32c,
                 Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Prepared::Gone,
-                Ok(Err(e)) => {
-                    return Prepared::Unreadable(item, format!("Could not read the file: {e}"))
-                }
+                Ok(Err(e)) => return unreadable(item, e),
                 Err(e) => {
                     return Prepared::Unreadable(item, format!("Could not read the file: {e}"))
                 }
@@ -737,6 +753,9 @@ async fn upload_file_put(
     );
 
     let unreadable = |e: std::io::Error| {
+        if is_in_use(&e) {
+            return PutFailure::InUse;
+        }
         PutFailure::Failed(HttpFailure::transport(format!(
             "Could not read '{}' to upload it: {e}",
             item.relative_path
@@ -975,16 +994,30 @@ impl<R: Runtime> UploadTracker<R> {
         });
     }
 
-    /// Puts the file back for another try after a delay, or gives up on it
-    /// once it has used its tries.
-    /// The file changed after it was hashed, so it starts again from the top.
-    fn changed(&self, mut item: UploadItem, batch_generation: u64) {
-        item.timestamp = now_millis();
+    fn back_on_queue(&self, mut item: UploadItem, wait: Duration, batch_generation: u64) {
+        item.timestamp = now_millis() + wait.as_millis() as u64;
         emit_file_upload_status(&item.relative_path, STATUS_QUEUED, None, &self.app_handle);
         requeue(&self.queue, &self.generation, batch_generation, [item]);
         self.released(1);
     }
 
+    /// The file changed after it was hashed, so it starts again from the top.
+    fn changed(&self, item: UploadItem, batch_generation: u64) {
+        self.back_on_queue(item, Duration::ZERO, batch_generation);
+    }
+
+    /// Nothing reports a lock being released, so the file is tried again
+    /// until it can be read. Waiting is not a failed attempt.
+    fn in_use(&self, item: UploadItem, batch_generation: u64) {
+        debug!(
+            "'{}' is locked by another program; waiting for it",
+            item.relative_path
+        );
+        self.back_on_queue(item, self.retry_delay, batch_generation);
+    }
+
+    /// Puts the file back for another try after a delay, or gives up on it
+    /// once it has used its tries.
     fn retry_or_fail(&self, mut item: UploadItem, error: String, batch_generation: u64) {
         item.retry_count += 1;
         if item.retry_count >= MAX_RETRY_COUNT {
@@ -995,11 +1028,8 @@ impl<R: Runtime> UploadTracker<R> {
             "Upload of '{}' failed (attempt {}/{}), will retry: {error}",
             item.relative_path, item.retry_count, MAX_RETRY_COUNT
         );
-        item.timestamp =
-            now_millis() + retry_backoff(self.retry_delay, item.retry_count).as_millis() as u64;
-        emit_file_upload_status(&item.relative_path, STATUS_QUEUED, None, &self.app_handle);
-        requeue(&self.queue, &self.generation, batch_generation, [item]);
-        self.released(1);
+        let wait = retry_backoff(self.retry_delay, item.retry_count);
+        self.back_on_queue(item, wait, batch_generation);
     }
 
     /// Shows or clears the reason uploads are not getting through.
@@ -1125,6 +1155,7 @@ pub async fn process_upload_queue<R: Runtime>(
                 Prepared::Unreadable(item, error) => {
                     tracker.retry_or_fail(item, error, batch.generation)
                 }
+                Prepared::InUse(item) => tracker.in_use(item, batch.generation),
             }
         }
         if ready.is_empty() {
@@ -1280,6 +1311,10 @@ pub async fn process_upload_queue<R: Runtime>(
                             upload.item.relative_path
                         );
                         tracker.changed(upload.item, batch_generation);
+                        return;
+                    }
+                    Err(PutFailure::InUse) => {
+                        tracker.in_use(upload.item, batch_generation);
                         return;
                     }
                     Err(PutFailure::Failed(failure)) => Err(HttpFailure {

@@ -645,6 +645,26 @@ async fn a_file_that_cannot_be_read_fails_instead_of_vanishing() {
     );
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_another_program_has_locked_waits_and_uploads_once_released() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _guard = ONE_AT_A_TIME.lock().await;
+    let sync = Harness::start(Server::start(healthy));
+    let path = sync.dir.write("locked.csv", b"x");
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    sync.queue_paths(vec![path]);
+
+    sync.run_for(Duration::from_secs(1)).await;
+    assert_eq!(sync.progress().total_failed, 0);
+    assert_eq!(sync.status("locked.csv").unwrap().status, "queued");
+
+    drop(lock);
+    let progress = sync.settled(1).await;
+    assert_eq!((progress.total_uploaded, progress.total_failed), (1, 0));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_deleted_before_its_turn_is_dropped_quietly() {
     let _guard = ONE_AT_A_TIME.lock().await;
