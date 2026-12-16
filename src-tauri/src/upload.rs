@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_store::StoreExt;
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
@@ -21,7 +21,7 @@ use crate::http_client::{
 };
 use crate::keyed_queue::{Keyed, KeyedQueue};
 use crate::sync_token::is_expired;
-use crate::{EVENT_TYPE_INITIAL, EVENT_TYPE_MODIFIED};
+use crate::{WatchedFolderState, EVENT_TYPE_INITIAL, EVENT_TYPE_MODIFIED};
 
 // Upload processing constants
 const MAX_BATCH_SIZE: usize = 1000;
@@ -88,6 +88,7 @@ pub struct UploadItem {
     pub relative_path: String,
     pub timestamp: u64,
     pub retry_count: u32,
+    pub waiting_for_lock: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -381,6 +382,7 @@ pub fn add_to_upload_queue_with_event_type<R: Runtime>(
                 relative_path: relative_path.clone(),
                 timestamp: now_millis(),
                 retry_count: 0,
+                waiting_for_lock: false,
             };
 
             let mut queue = upload_queue.lock();
@@ -542,10 +544,9 @@ enum Prepared {
     Ready(PreparedUpload),
     /// The file was deleted or replaced by a folder before it could be read.
     Gone,
-    /// The file is there but could not be read, for example while another
-    /// program still has it locked.
+    /// The file is there but could not be read.
     Unreadable(UploadItem, String),
-    /// Another program has the file locked.
+    /// Another program still has the file locked.
     InUse(UploadItem),
 }
 
@@ -1007,12 +1008,25 @@ impl<R: Runtime> UploadTracker<R> {
     }
 
     /// Nothing reports a lock being released, so the file is tried again
-    /// until it can be read. Waiting is not a failed attempt.
-    fn in_use(&self, item: UploadItem, batch_generation: u64) {
-        debug!(
-            "'{}' is locked by another program; waiting for it",
-            item.relative_path
-        );
+    /// until it can be read or its folder is no longer watched. Waiting is
+    /// not a failed attempt.
+    fn in_use(&self, mut item: UploadItem, batch_generation: u64) {
+        let watched = self.app_handle.state::<WatchedFolderState>().lock().clone();
+        if !watched.is_some_and(|folder| std::path::Path::new(&item.path).starts_with(folder)) {
+            info!(
+                "'{}' is locked and its folder is no longer watched; not waiting for it",
+                item.relative_path
+            );
+            self.released(1);
+            return;
+        }
+        if !item.waiting_for_lock {
+            info!(
+                "'{}' is locked by another program; waiting for it",
+                item.relative_path
+            );
+            item.waiting_for_lock = true;
+        }
         self.back_on_queue(item, self.retry_delay, batch_generation);
     }
 
@@ -1566,6 +1580,7 @@ mod tests {
                     relative_path: path.to_string(),
                     timestamp: 0,
                     retry_count: 0,
+                    waiting_for_lock: false,
                 })
                 .collect(),
         ))
@@ -1622,6 +1637,7 @@ mod tests {
             relative_path: "a".to_string(),
             timestamp: 7,
             retry_count: 0,
+            waiting_for_lock: false,
         });
 
         for item in &mut batch.items {
@@ -1651,6 +1667,7 @@ mod tests {
                     relative_path: String::new(),
                     timestamp: round,
                     retry_count: 0,
+                    waiting_for_lock: false,
                 });
             }
         }
@@ -1698,6 +1715,7 @@ mod tests {
             relative_path: path.to_string(),
             timestamp,
             retry_count: 0,
+            waiting_for_lock: false,
         }
     }
 
