@@ -25,7 +25,7 @@ use labric_sync_lib::{
     create_shared_client, enqueue_scanned_files, process_upload_queue, FileUploadStatus,
     SessionContext, SessionContextState, UploadConfig, UploadConfigState, UploadOptions,
     UploadProgress, UploadProgressState, UploadQueue, UploadQueueGeneration, UploadStatusLog,
-    SETTINGS_STORE_FILENAME,
+    WatchedFolderState, SETTINGS_STORE_FILENAME,
 };
 
 // ── The stand-in server ─────────────────────────────────────────────────
@@ -288,6 +288,10 @@ impl Harness {
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
         app.manage(UploadStatusLog::default());
+        let dir = TempDir::new();
+        let watched_folder: WatchedFolderState =
+            Arc::new(Mutex::new(Some(dir.path().to_string_lossy().into_owned())));
+        app.manage(watched_folder);
         let store = app.store(SETTINGS_STORE_FILENAME).unwrap();
         match token {
             Some(token) => store.set("token", token),
@@ -325,7 +329,7 @@ impl Harness {
         ));
         Self {
             app,
-            dir: TempDir::new(),
+            dir,
             server,
             queue,
             config,
@@ -643,6 +647,47 @@ async fn a_file_that_cannot_be_read_fails_instead_of_vanishing() {
         status.error.as_deref().unwrap().contains("Could not read the file"),
         "{status:?}"
     );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_another_program_has_locked_waits_and_uploads_once_released() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _guard = ONE_AT_A_TIME.lock().await;
+    let sync = Harness::start(Server::start(healthy));
+    let path = sync.dir.write("locked.csv", b"x");
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    sync.queue_paths(vec![path]);
+
+    sync.run_for(Duration::from_secs(1)).await;
+    assert_eq!(sync.progress().total_failed, 0);
+    assert_eq!(sync.status("locked.csv").unwrap().status, "queued");
+
+    drop(lock);
+    let progress = sync.settled(1).await;
+    assert_eq!((progress.total_uploaded, progress.total_failed), (1, 0));
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_file_stops_waiting_once_its_folder_is_no_longer_watched() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _guard = ONE_AT_A_TIME.lock().await;
+    let sync = Harness::start(Server::start(healthy));
+    let path = sync.dir.write("locked.csv", b"x");
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    sync.queue_paths(vec![path]);
+    sync.run_for(Duration::from_millis(300)).await;
+    assert_eq!(sync.queue.lock().len() + sync.progress().in_flight, 1);
+
+    *sync.app.state::<WatchedFolderState>().lock() = None;
+    sync.settled(0).await;
+    drop(lock);
+    sync.run_for(Duration::from_millis(300)).await;
+
+    assert_eq!(sync.server.puts().len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
