@@ -1,6 +1,6 @@
 [package]
 name = "labric-sync"
-version = "0.2.26"
+version = "0.2.28"
 description = "Labric Sync desktop app"
 authors = ["Labric"]
 edition = "2021"
@@ -49,7 +49,7 @@ futures = "0.3"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"
-tauri-plugin-autostart = "2"
+tauri-plugin-autostart = "=2.5.1"
 tauri-plugin-single-instance = "2"
 
 [dev-dependencies]
